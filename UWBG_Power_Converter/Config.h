@@ -556,10 +556,10 @@
 #define BUCK_CC_CEILING_A     2.0
 
 // ---------------------------------------------------------------------------
-// BLOCK 31: WiFi dashboard -- network credentials and server port
+// BLOCK 31: WiFi dashboard -- network credentials, server port, and login
 //
-// WHAT: The WiFi network the Giga joins, and the port its read-only status
-//       dashboard listens on.
+// WHAT: The WiFi network the Giga joins, the port its status dashboard
+//       listens on, and the username/password gating access to it.
 //
 // HOW:  Fill in WIFI_SSID/WIFI_PASSWORD with your actual network before
 //       uploading -- same as WiFi_Giga_Test.ino, which is where this
@@ -567,14 +567,27 @@
 //       verified in isolation before being ported into the real firmware
 //       here. WEB_DASHBOARD_PORT 80 is the default HTTP port, so the
 //       dashboard is reachable by just typing the Giga's IP address into
-//       a browser with nothing extra appended.
+//       a browser with nothing extra appended. DASHBOARD_USERNAME/
+//       DASHBOARD_PASSWORD gate every request (viewing AND relay control)
+//       behind the browser's own built-in HTTP Basic Auth login prompt --
+//       WebDashboard.cpp checks these before serving anything.
 //
 // WHY:  This is a local-network-only feature (same room/lab during a
-//       demo), so a hardcoded SSID/password is an accepted simplification
-//       here, not an oversight -- see 01-Wiring-and-Assembly.md for the
-//       same reasoning already applied to the relay module's wiring.
-//       Don't commit your real WiFi password if this project's repo is
-//       ever made public.
+//       demo), so hardcoded credentials are an accepted simplification
+//       here, not an oversight -- same reasoning already applied to the
+//       relay module's wiring in 01-Wiring-and-Assembly.md. Don't commit
+//       your real WiFi password or dashboard password if this project's
+//       repo is ever made public.
+//
+// WHY REMOTE RELAY CONTROL, BEYOND THE PRODUCT SPECIFICATION'S SCOPE:
+//       the Product Specification's Safety section only covers the
+//       formally-documented system; this dashboard's relay control is an
+//       explicit extra the team chose to add beyond that scope, accepted
+//       with the understanding that it isn't a reviewed/documented
+//       requirement. It reuses loadControl_setDesired() -- the exact same
+//       call the touchscreen's own relay buttons make -- so a remote
+//       toggle can't do anything the touchscreen couldn't already do, and
+//       duty cycle remains untouched here, still touchscreen-only.
 //
 // THIS IS STILL UNVERIFIED ON REAL HARDWARE: the WiFi.h library's API
 //       (WiFi.begin(), WiFiServer, WiFiClient) is assumed correct based on
@@ -588,5 +601,7 @@
 #define WIFI_SSID          "YOUR_WIFI_NETWORK_NAME_HERE"
 #define WIFI_PASSWORD      "YOUR_WIFI_PASSWORD_HERE"
 #define WEB_DASHBOARD_PORT 80
+#define DASHBOARD_USERNAME "admin"
+#define DASHBOARD_PASSWORD "YOUR_DASHBOARD_PASSWORD_HERE"
 
 #endif

@@ -36,7 +36,7 @@ void setup() {
   temperatureSensors_init(); // Bring up the 1-Wire bus for the GaN switch + inductor probes
   relays_init();             // Set up the 6 relay pins as outputs, all starting OFF
   loadControl_init();        // Operator intent for all 6 relays starts at OFF too
-  webDashboard_init();        // Join WiFi and start the read-only status page (skips itself cleanly if WiFi fails)
+  webDashboard_init();        // Join WiFi and start the login-protected status/relay-control page (skips itself cleanly if WiFi fails)
 
   if (MANUAL_PWM_TEST_MODE) {   // Print usage instructions only when the test mode is actually active
     Serial.println(F("MANUAL PWM TEST MODE: type a duty cycle 0-100 and press Enter."));

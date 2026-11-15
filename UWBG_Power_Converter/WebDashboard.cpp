@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <string.h>          // WHAT: strlen() -- used by the base64 encoder and the Authorization header check below
 #include <WiFi.h>            // WHAT: the Giga's WiFi library -- WiFi.begin(), WiFiServer, WiFiClient
 #include "WebDashboard.h"    // WHAT: this module's own public interface
 #include "Config.h"          // WHAT: WIFI_SSID, WIFI_PASSWORD, WEB_DASHBOARD_PORT
@@ -15,6 +16,38 @@
 // ---------------------------------------------------------------------------
 static WiFiServer server(WEB_DASHBOARD_PORT);
 static bool wifiConnected = false;   // WHAT: remembers whether setup actually succeeded, so update() can skip work cleanly if not
+
+// ---------------------------------------------------------------------------
+// BLOCK 1.1: login -- a minimal base64 encoder, so we can compute what a
+// valid "Authorization: Basic ..." header should look like once at
+// startup, then just string-compare against it on every request.
+//
+// WHY WRITTEN BY HAND: Arduino/mbed doesn't ship a base64 helper by
+// default, and pulling in a library for one encode-once-at-boot operation
+// is more than this needs -- this is the same "write the small thing
+// directly" approach already used project-wide (direct PWM registers,
+// direct INA226 register reads) rather than reaching for a dependency.
+// ---------------------------------------------------------------------------
+static char expectedAuthValue[64];   // Holds the base64("username:password") this dashboard requires
+
+static void base64Encode(const char* input, char* output, size_t outputSize) {
+  static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t inputLen = strlen(input);
+  size_t outIndex = 0;
+
+  for (size_t i = 0; i < inputLen; i += 3) {
+    uint32_t chunk = ((uint32_t)(uint8_t)input[i]) << 16;
+    if (i + 1 < inputLen) chunk |= ((uint32_t)(uint8_t)input[i + 1]) << 8;
+    if (i + 2 < inputLen) chunk |= (uint32_t)(uint8_t)input[i + 2];
+
+    if (outIndex + 4 >= outputSize) break;   // Guard against overflowing the output buffer
+    output[outIndex++] = table[(chunk >> 18) & 0x3F];
+    output[outIndex++] = table[(chunk >> 12) & 0x3F];
+    output[outIndex++] = (i + 1 < inputLen) ? table[(chunk >> 6) & 0x3F] : '=';
+    output[outIndex++] = (i + 2 < inputLen) ? table[chunk & 0x3F] : '=';
+  }
+  output[outIndex] = '\0';
+}
 
 // ---------------------------------------------------------------------------
 // BLOCK 2: webDashboard_init()
@@ -57,6 +90,12 @@ void webDashboard_init() {
 
   server.begin();
   wifiConnected = true;
+
+  // Compute once what a valid login looks like, so every request after
+  // this is just a cheap string compare, not a re-encode every time.
+  char credentials[48];
+  snprintf(credentials, sizeof(credentials), "%s:%s", DASHBOARD_USERNAME, DASHBOARD_PASSWORD);
+  base64Encode(credentials, expectedAuthValue, sizeof(expectedAuthValue));
 }
 
 // ---------------------------------------------------------------------------
@@ -87,6 +126,9 @@ static void sendPowerRow(WiFiClient& client, const char* label, const PowerReadi
 // Writes one row of the relay-state table, reusing the exact same
 // desired/actual/WAIT logic the touchscreen's Relays tab already uses --
 // see Display.cpp's drawRelayButton() for the original version of this.
+// Now also includes a toggle link that calls loadControl_setDesired() --
+// the identical function a touchscreen tap would call -- gated behind the
+// login check in webDashboard_update() before this is ever reached.
 static void sendRelayRow(WiFiClient& client, const char* label, RelayId relay) {
   bool desired = loadControl_getDesired(relay);
   bool actual  = loadControl_getActual(relay);
@@ -110,24 +152,50 @@ static void sendRelayRow(WiFiClient& client, const char* label, RelayId relay) {
   client.print(stateColor);
   client.print(F(";font-weight:bold\">"));
   client.print(stateText);
-  client.print(F("</td></tr>"));
+  client.print(F("</td><td><a href=\"/toggle?relay="));
+  client.print((int)relay);
+  client.print(F("&state="));
+  client.print(desired ? 0 : 1);   // Link always toggles to the opposite of the current desired state
+  client.print(F("\">Turn "));
+  client.print(desired ? F("OFF") : F("ON"));
+  client.print(F("</a></td></tr>"));
+}
+
+// ---------------------------------------------------------------------------
+// BLOCK 3.5: sendUnauthorized() -- the login challenge.
+//
+// WHAT: Tells the browser "you need to log in", which makes it pop up
+//       its own built-in username/password prompt and retry the same
+//       request with credentials attached -- no custom login page needed.
+// ---------------------------------------------------------------------------
+static void sendUnauthorized(WiFiClient& client) {
+  client.println(F("HTTP/1.1 401 Unauthorized"));
+  client.println(F("WWW-Authenticate: Basic realm=\"UWBG Power Converter\""));
+  client.println(F("Content-Type: text/html"));
+  client.println(F("Connection: close"));
+  client.println();
+  client.println(F("<html><body><h1>401 Unauthorized</h1><p>Login required.</p></body></html>"));
+  delay(1);
+  client.stop();
 }
 
 // ---------------------------------------------------------------------------
 // BLOCK 4: webDashboard_update()
 //
-// WHAT: Checks for a waiting browser connection; if one exists, serves
-//       the full status page built from the DisplayData passed in.
+// WHAT: Checks for a waiting browser connection; if one exists, reads
+//       its request line and headers, checks the login, then either
+//       applies a relay toggle or serves the full status page.
 // HOW:  Same non-blocking server.available() check as WiFi_Giga_Test.ino,
 //       called from the main .ino at the same point the touchscreen
 //       display is refreshed, reusing the identical DisplayData struct
-//       that was just built for it -- no duplicate sensor reads.
-// WHY READ-ONLY: this function never reads anything from the client
-//       request, and never calls loadControl_setDesired() or
-//       boost_setDutyCycle() or anything else that could change system
-//       state -- it only ever writes a page out. There is no code path
-//       here, intentionally, by which a network request could affect
-//       the running system.
+//       that was just built for it -- no duplicate sensor reads. Unlike
+//       the original read-only version, this now actually parses the
+//       request line (for a "/toggle?relay=N&state=0|1" path) and the
+//       Authorization header, instead of draining and discarding them.
+// WHY LOGIN IS CHECKED FIRST, BEFORE ANYTHING ELSE: no page content and
+//       no relay toggle is ever reachable without a valid login -- the
+//       function returns via sendUnauthorized() before either path runs
+//       if the check fails.
 // ---------------------------------------------------------------------------
 void webDashboard_update(const DisplayData& data) {
   if (!wifiConnected) {
@@ -140,15 +208,60 @@ void webDashboard_update(const DisplayData& data) {
   }
 
   // Give the browser a brief, bounded moment to finish sending its
-  // request before we respond -- same reasoning as WiFi_Giga_Test.ino's
-  // handleClient(). We don't parse the request at all (every request
-  // gets the same page), so this is just drain-and-discard.
+  // request before we try to read it -- same reasoning as
+  // WiFi_Giga_Test.ino's handleClient().
   unsigned long waitStart = millis();
   while (!client.available() && millis() - waitStart < 1000) {
     // bounded wait for one already-connected client; doesn't stall loop()
   }
+
+  String requestLine = client.readStringUntil('\r');
+  client.readStringUntil('\n');   // consume the trailing \n after \r
+
+  bool authorized = false;
+  String headerLine;
+  do {
+    headerLine = client.readStringUntil('\r');
+    client.readStringUntil('\n');
+    if (headerLine.startsWith("Authorization: Basic ")) {
+      String provided = headerLine.substring(strlen("Authorization: Basic "));
+      provided.trim();
+      if (provided.equals(expectedAuthValue)) {
+        authorized = true;
+      }
+    }
+  } while (headerLine.length() > 0);   // A blank line marks the end of the headers
+
   while (client.available()) {
-    client.read();
+    client.read();   // Drain anything left (e.g. a request body) -- nothing here needs it
+  }
+
+  if (!authorized) {
+    sendUnauthorized(client);
+    return;
+  }
+
+  // --- Relay toggle: GET /toggle?relay=N&state=0|1 -- handled and
+  // redirected BEFORE any page content is sent, so this never renders
+  // a page body of its own. ---
+  int toggleIndex = requestLine.indexOf("/toggle?");
+  if (toggleIndex >= 0) {
+    int relayIndex = requestLine.indexOf("relay=");
+    int stateIndex = requestLine.indexOf("state=");
+    if (relayIndex >= 0 && stateIndex >= 0) {
+      int relayId = requestLine.substring(relayIndex + 6).toInt();
+      int stateVal = requestLine.substring(stateIndex + 6).toInt();
+      if (relayId >= 0 && relayId < RELAY_COUNT) {
+        loadControl_setDesired((RelayId)relayId, stateVal == 1);
+      }
+    }
+    client.println(F("HTTP/1.1 303 See Other"));
+    client.println(F("Location: /"));
+    client.println(F("Connection: close"));
+    client.println();
+    delay(1);
+    client.stop();
+    return;
   }
 
   // --- HTTP response headers ---
@@ -213,7 +326,7 @@ void webDashboard_update(const DisplayData& data) {
   client.print(F("</td></tr></table>"));
 
   // --- Relay states -- view-only, matching the touchscreen's Relays tab exactly ---
-  client.print(F("<table><tr><th>Relay</th><th>State</th></tr>"));
+  client.print(F("<table><tr><th>Relay</th><th>State</th><th>Control</th></tr>"));
   sendRelayRow(client, "Solar", RELAY_SOLAR);
   sendRelayRow(client, "Wind", RELAY_WIND);
   sendRelayRow(client, "Data Center Load", RELAY_LOAD_DATACENTER);
@@ -222,7 +335,7 @@ void webDashboard_update(const DisplayData& data) {
   sendRelayRow(client, "Other Load", RELAY_LOAD_OTHER);
   client.print(F("</table>"));
 
-  client.print(F("<p style=\"color:#888;font-size:0.85em\">Read-only view. Duty cycle and relay control are only ever set at the physical touchscreen, never over the network.</p>"));
+  client.print(F("<p style=\"color:#888;font-size:0.85em\">Relay control above calls the same function a touchscreen tap would -- nothing here can do more than the physical panel can. Duty cycle remains touchscreen-only, not settable from this page.</p>"));
   client.print(F("</body></html>"));
 
   delay(1);           // same brief pause as WiFi_Giga_Test.ino, so the data above actually goes out before closing
