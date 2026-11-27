@@ -100,7 +100,17 @@ static float currentDutyPercent = 0.0;
 // ---------------------------------------------------------------------
 #define LOAD_INA226_ADDRESS      0x40
 #define SHUNT_RESISTOR_OHMS      0.010   // Same 0.010 ohm shunt used project-wide
-#define MAX_EXPECTED_AMPS        2.0     // Same 0-2A calibration range used project-wide
+
+// WHY 6.0, NOT 2.0: this sets the INA226's internal Current register
+// scale, not just a display range -- any real current above this value
+// makes the chip's own current calculation overflow, and it then
+// silently reports a flat MAX_EXPECTED_AMPS reading forever (exactly
+// what was happening at a pinned "2.000 A" while real current was
+// actually higher). HARD_CURRENT_LIMIT_A below is 5.0A, so the sensor
+// has to be able to see past that or the trip can never fire. 6.0A
+// clears that with margin and still stays under this shunt's own ADC
+// ceiling (Vshunt_max 81.92mV / 0.010 ohm = ~8.19A physical limit).
+#define MAX_EXPECTED_AMPS        6.0
 
 INA226_WE inaLoad = INA226_WE(LOAD_INA226_ADDRESS);
 
@@ -108,6 +118,15 @@ static void configureSensors() {
   Wire.begin();
   inaLoad.init();
   inaLoad.setResistorRange(SHUNT_RESISTOR_OHMS, MAX_EXPECTED_AMPS);
+
+  // At the chip's default AVG=1, every reading is a single raw ADC
+  // conversion -- right at the INA226's own noise floor, which is why
+  // idle current jitters by a count or two instead of sitting at 0.
+  // AVERAGE_64 has the chip internally average 64 conversions per
+  // reading before handing it back, so the number it reports is already
+  // smoothed in hardware -- no software filtering or added lag needed.
+  inaLoad.setAverage(INA226_AVERAGE_64);
+
   configureSoftwareIna226();   // Brings up the battery-side sensor on its own software bus -- see BLOCK 2.1
 }
 
@@ -152,11 +171,23 @@ static uint16_t softWireReadRegister(uint8_t reg) {
   return value;
 }
 
+#define INA226_REG_CONFIG        0x00
+
 static void configureSoftwareIna226() {
   softWire.begin();
   float currentLSB = MAX_EXPECTED_AMPS / 32768.0;
   uint16_t calibration = (uint16_t)(0.00512 / (currentLSB * SHUNT_RESISTOR_OHMS));
   softWireWriteRegister(INA226_REG_CALIBRATION, calibration);
+
+  // Same AVG=64 hardware-averaging fix as the load sensor, just written
+  // out as a raw Config register value since INA226_WE's setAverage()
+  // isn't available on a SoftwareWire bus. Per the datasheet: bits 15:12
+  // must stay 0100 (reserved), AVG field (bits 11:9) = 011 for 64
+  // samples, VBUSCT/VSHCT (bits 8:6 and 5:3) left at the chip's default
+  // 1.1ms each, MODE (bits 2:0) = 111 for continuous shunt+bus -- i.e.
+  // everything the chip powers up with (0x4127), just with AVG raised.
+  uint16_t config = (0b0100 << 12) | (0b011 << 9) | (0b100 << 6) | (0b100 << 3) | 0b111;
+  softWireWriteRegister(INA226_REG_CONFIG, config);
 }
 
 static float softWireGetBusVoltage_V() {
@@ -257,29 +288,62 @@ static void checkForStartCommand() {
 // BLOCK 6: automatic closed-loop voltage control.
 //
 // WHAT: Every CONTROL_INTERVAL_MS, reads the LOAD-side voltage and
-//       nudges duty cycle up or down by STEP_SIZE_PERCENT, climbing
-//       toward TARGET_LOAD_VOLTAGE_V -- same step-controller pattern as
+//       nudges duty cycle up or down, climbing toward
+//       TARGET_LOAD_VOLTAGE_V -- same step-controller pattern as
 //       CurrentControl_Uno_Test.ino's current loop, just driven by
 //       voltage instead of current. Runs automatically once STARTed --
 //       no manual duty number needs to be typed anymore.
 // WHY STEPPING, NOT JUMPING: same reasoning as the real
 //       ChargeController.cpp -- predictable and safe while the
 //       mechanism is still being proven on real hardware, at the cost
-//       of being slower than a PID would be.
+//       of being slower than a PID would be. (Checked: the real
+//       ChargeController.cpp uses a single fixed step with no
+//       deadband, so it has the exact same steady-state ripple this
+//       one did -- the two-tier step below is a refinement on top of
+//       that pattern, not something copied from it.)
+// WHY TWO STEP SIZES, NOT ONE: a single fixed step has to be big enough
+//       to climb from 0% to the target in a reasonable number of
+//       control ticks, but that same size then makes it overshoot by
+//       one step forever once it arrives -- duty (and therefore load
+//       voltage) oscillates back and forth around the target rather
+//       than settling. Once the reading is already close,
+//       STEP_SIZE_FINE_PERCENT is used instead, so the loop still
+//       corrects drift but settles to a much smaller ripple instead of
+//       hunting by a full 0.5% every tick.
+// WHY A DEADBAND ON TOP OF THAT: even a 0.1% fine step still nudges
+//       duty cycle every single tick forever, so it never actually
+//       stops moving -- it just hunts in a smaller range. Inside
+//       DEADBAND_VOLTAGE_V of the target, duty cycle is left alone
+//       completely (no step at all, in either direction), so once the
+//       loop gets close it can actually settle instead of perpetually
+//       correcting a difference that's within the sensor's own noise
+//       anyway.
 // ---------------------------------------------------------------------
-#define TARGET_LOAD_VOLTAGE_V   5.0
-#define STEP_SIZE_PERCENT       0.5
-#define CONTROL_INTERVAL_MS     100
+#define TARGET_LOAD_VOLTAGE_V     5.0
+#define STEP_SIZE_COARSE_PERCENT  0.5    // used while far from target -- gets us there quickly
+#define STEP_SIZE_FINE_PERCENT    0.1    // used while close but outside the deadband
+#define FINE_STEP_THRESHOLD_V     0.2    // "close" = within this many volts of TARGET_LOAD_VOLTAGE_V
+#define DEADBAND_VOLTAGE_V        0.02   // inside this, duty cycle is left completely alone
+#define CONTROL_INTERVAL_MS       100
 
 static unsigned long lastControlTick = 0;
 
 static void runControlStep() {
   float loadVolts = inaLoad.getBusVoltage_V();
+  float error = loadVolts - TARGET_LOAD_VOLTAGE_V;
 
-  if (loadVolts < TARGET_LOAD_VOLTAGE_V) {
-    currentDutyPercent += STEP_SIZE_PERCENT;
-  } else if (loadVolts > TARGET_LOAD_VOLTAGE_V) {
-    currentDutyPercent -= STEP_SIZE_PERCENT;
+  if (fabs(error) <= DEADBAND_VOLTAGE_V) {
+    setDuty(currentDutyPercent);   // Already close enough -- hold steady, no step this tick
+    return;
+  }
+
+  float step = (fabs(error) < FINE_STEP_THRESHOLD_V) ? STEP_SIZE_FINE_PERCENT
+                                                      : STEP_SIZE_COARSE_PERCENT;
+
+  if (error < 0.0) {
+    currentDutyPercent += step;   // loadVolts < target -- push harder
+  } else if (error > 0.0) {
+    currentDutyPercent -= step;   // loadVolts > target -- ease back
   }
 
   // Hard ceiling -- never exceed 80%, even if 5V is never actually reached

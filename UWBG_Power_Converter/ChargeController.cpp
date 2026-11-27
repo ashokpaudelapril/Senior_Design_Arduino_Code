@@ -34,8 +34,10 @@
 // ---------------------------------------------------------------------------
 
 #include <Arduino.h>
+#include <stdio.h>   // snprintf() -- for formatting faultReason with the actual reading that tripped it
 #include "ChargeController.h"
 #include "BoostConverter.h"
+#include "Relays.h"
 #include "Sensors.h"
 #include "TemperatureSensors.h"
 #include "Config.h"
@@ -43,13 +45,23 @@
 static float dutyPercent = 0.0;          // Commanded duty cycle, remembered between update() calls
 static bool  faulted = false;            // Once true, stays true until chargeController_init() runs again (e.g. reset)
 static unsigned long timeAtMaxDuty = 0;  // millis() timestamp when we FIRST got pinned at the ceiling below target; 0 = not currently pinned
-static const char* faultReason = "";     // Short human-readable reason for the latched fault, for the display
+// UPDATED 2026-11-25, per the user's request that the website show "what
+// caused it to fail" so engineers don't have to go hunting -- this used
+// to point at a fixed string literal per fault (e.g. "Overtemperature
+// (boost GaN switch)"), which named the CATEGORY but never the actual
+// reading or the limit it crossed. Now a fixed buffer formatted with
+// snprintf() at the moment of the fault, so the reason itself carries
+// the same numbers the Serial fault print always has -- the display and
+// website were just never given them.
+static char faultReason[96] = "";   // Human-readable reason for the latched fault, now WITH the number that tripped it
+static bool  remoteStopped = false;      // True while an operator has deliberately paused charging remotely -- see BLOCK 32 in the header
 
 void chargeController_init() {
   dutyPercent  = 0.0;   // Start at 0% -- switch off, same safe default as boost_init()
   faulted      = false; // Clear any previous fault -- this only runs at power-up/reset, so this IS the reset
-  faultReason  = "";    // No fault reason to show until something actually trips
+  faultReason[0] = '\0';    // No fault reason to show until something actually trips
   timeAtMaxDuty = 0;    // Not pinned at the ceiling yet
+  remoteStopped = false; // Start running, not paused -- same "safe, known starting state" reasoning as everything else here
 
   boost_setDutyCycle(dutyPercent);   // Push that starting value out to the hardware immediately
 }
@@ -86,12 +98,19 @@ void chargeController_init() {
 void chargeController_update() {
   if (faulted) {
     boost_setDutyCycle(0.0);   // Already faulted -- keep the output off, do nothing else
+    relays_setState(RELAY_BOOST_OUTPUT, false);   // Physically disconnect too -- 0% duty alone doesn't hold input/output apart, see Config.h BLOCK 25
+    return;
+  }
+
+  if (remoteStopped) {
+    boost_setDutyCycle(0.0);   // Deliberately paused, not faulted -- no fault flag, no fault reason, fully resumable
+    relays_setState(RELAY_BOOST_OUTPUT, false);   // Same disconnect as the fault path -- "paused" still means input/output would equalize without it
     return;
   }
 
   if (!sensors_isBatterySensorConnected()) {
     faulted = true;
-    faultReason = "Battery sensor not responding";   // Shown on the display's Status tab
+    snprintf(faultReason, sizeof(faultReason), "Battery sensor not responding");   // Shown on the display's Status tab
     dutyPercent = 0.0;
     boost_setDutyCycle(0.0);
     Serial.println(F("FAULT: battery sensor not responding -- output disabled."));
@@ -121,9 +140,12 @@ void chargeController_update() {
       timeAtMaxDuty = millis();   // First time we've seen this -- start the clock
     } else if (millis() - timeAtMaxDuty >= CHARGE_FAULT_TIMEOUT_MS) {
       faulted = true;
-      faultReason = "Possible open circuit (no battery/load)";   // Shown on the display's Status tab
+      snprintf(faultReason, sizeof(faultReason),
+               "Possible open circuit: duty pinned at %.0f%% for %lums without reaching %.2fA target",
+               dutyPercent, millis() - timeAtMaxDuty, CHARGE_TARGET_CURRENT_A);   // Shown on the display's Status tab
       dutyPercent = 0.0;
       boost_setDutyCycle(0.0);
+      relays_setState(RELAY_BOOST_OUTPUT, false);   // Disconnect -- same reasoning as the other fault paths above
       Serial.println(F("FAULT: duty cycle pinned at ceiling without reaching CC target -- possible open circuit. Output disabled."));
       return;
     }
@@ -132,6 +154,7 @@ void chargeController_update() {
   }
 
   boost_setDutyCycle(dutyPercent);   // Apply the updated duty cycle to the gate drive
+  relays_setState(RELAY_BOOST_OUTPUT, true);   // Charging is actively running -- safe to stay connected
 }
 
 float chargeController_getDutyCycle() {
@@ -181,9 +204,21 @@ void chargeController_checkHardLimits() {
 
   if (battery.busVoltage_V > HARD_LIMIT_MAX_VOLTAGE_V || battery.current_A > HARD_LIMIT_MAX_CURRENT_A) {
     faulted = true;
-    faultReason = "Hard voltage/current limit exceeded";   // Shown on the display's Status tab
+    // Names whichever one actually tripped, with both readings for
+    // context -- a voltage-only message when current also happened to
+    // be elevated would send an engineer looking in the wrong place.
+    if (battery.busVoltage_V > HARD_LIMIT_MAX_VOLTAGE_V) {
+      snprintf(faultReason, sizeof(faultReason),
+               "Hard limit: battery voltage %.1fV exceeds %.1fV max (I=%.2fA)",
+               battery.busVoltage_V, HARD_LIMIT_MAX_VOLTAGE_V, battery.current_A);
+    } else {
+      snprintf(faultReason, sizeof(faultReason),
+               "Hard limit: battery current %.2fA exceeds %.2fA max (V=%.1fV)",
+               battery.current_A, HARD_LIMIT_MAX_CURRENT_A, battery.busVoltage_V);
+    }
     dutyPercent = 0.0;
     boost_setDutyCycle(0.0);   // Immediately override whatever duty cycle either mode just commanded
+    relays_setState(RELAY_BOOST_OUTPUT, false);   // Disconnect -- same reasoning as the other fault paths above
 
     Serial.print(F("FAULT: hard safety limit exceeded (V="));
     Serial.print(battery.busVoltage_V);
@@ -193,7 +228,7 @@ void chargeController_checkHardLimits() {
     return;
   }
 
-  // --- Thermal protection (Block 22-24): GaN switch and inductor overtemperature ---
+  // --- Thermal protection (Block 22-24): boost GaN switch overtemperature ---
   //
   // WHAT: Checks the latest cached temperature reading (never blocks -- see
   //       TemperatureSensors.h) against the limits in Config.h.
@@ -213,17 +248,55 @@ void chargeController_checkHardLimits() {
   //       oversight, and worth knowing about.
   TemperatureReading temps = temperatureSensors_getLatest();
 
-  if (temps.valid && (temps.ganSwitchTemp_C > HARD_LIMIT_MAX_GAN_TEMP_C ||
-                       temps.inductorTemp_C  > HARD_LIMIT_MAX_INDUCTOR_TEMP_C)) {
+  if (temps.valid && temps.boostGanSwitchTemp_C > HARD_LIMIT_MAX_GAN_TEMP_C) {
     faulted = true;
-    faultReason = "Overtemperature (GaN switch or inductor)";   // Shown on the display's Status tab
+    snprintf(faultReason, sizeof(faultReason),
+             "Overtemperature: boost GaN switch %.1fC exceeds %.1fC max",
+             temps.boostGanSwitchTemp_C, HARD_LIMIT_MAX_GAN_TEMP_C);   // Shown on the display's Status tab
     dutyPercent = 0.0;
     boost_setDutyCycle(0.0);
+    relays_setState(RELAY_BOOST_OUTPUT, false);   // Disconnect -- same reasoning as the other fault paths above
 
-    Serial.print(F("FAULT: overtemperature (GaN="));
-    Serial.print(temps.ganSwitchTemp_C);
-    Serial.print(F("C, Inductor="));
-    Serial.print(temps.inductorTemp_C);
+    Serial.print(F("FAULT: boost GaN switch overtemperature (T="));
+    Serial.print(temps.boostGanSwitchTemp_C);
     Serial.println(F("C) -- output disabled."));
   }
+}
+
+// ---------------------------------------------------------------------------
+// BLOCK 32 (implementation): remote stop/resume -- see the header for why
+// this is a separate flag from the fault latch above.
+// ---------------------------------------------------------------------------
+
+void chargeController_remoteStop() {
+  remoteStopped = true;
+  dutyPercent = 0.0;          // Zero the tracked value too, not just the hardware -- same reasoning as the fault paths above, so a later print or a resume doesn't start from a stale pre-stop duty
+  boost_setDutyCycle(0.0);    // Apply immediately -- don't wait for the next chargeController_update() tick
+  relays_setState(RELAY_BOOST_OUTPUT, false);   // Disconnect immediately too -- same reasoning as the fault paths, don't wait for the next update() tick either
+  Serial.println(F("Charging remotely STOPPED -- duty forced to 0%. Call chargeController_remoteResume() (or the dashboard's Resume button) to continue."));
+}
+
+void chargeController_remoteResume() {
+  remoteStopped = false;   // The next chargeController_update() call simply proceeds normally from dutyPercent == 0.0, as if nothing had happened
+  Serial.println(F("Charging remotely RESUMED."));
+}
+
+bool chargeController_isRemoteStopped() {
+  return remoteStopped;
+}
+
+// ---------------------------------------------------------------------------
+// BLOCK 35 (implementation): remote fault clear -- see the header for the
+// full reasoning, including why this is a genuine weakening of the
+// original physical-reset-only guarantee, not just a new feature.
+// ---------------------------------------------------------------------------
+void chargeController_clearFault() {
+  faulted       = false;
+  faultReason[0] = '\0';
+  timeAtMaxDuty = 0;
+  dutyPercent   = 0.0;
+  boost_setDutyCycle(0.0);
+  remoteStopped = true;   // Force stopped, even if it already was -- clearing a fault must never itself resume charging
+  relays_setState(RELAY_BOOST_OUTPUT, false);   // Stays open until an explicit Resume -- same as remoteStop()'s own disconnect
+  Serial.println(F("Fault CLEARED remotely. Charging is still STOPPED -- call chargeController_remoteResume() (or the dashboard's Resume button) to actually resume."));
 }

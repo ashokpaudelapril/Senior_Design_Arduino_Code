@@ -91,4 +91,70 @@ const char* chargeController_getFaultReason();
 
 void chargeController_checkHardLimits();
 
+// ---------------------------------------------------------------------------
+// BLOCK 32: remote stop/resume -- a deliberate, reversible operator pause,
+// separate from the fault latch above.
+//
+// WHAT: chargeController_remoteStop() immediately forces duty cycle to 0%
+//       and holds it there; chargeController_remoteResume() lets normal
+//       CC/CV control continue again from 0%. chargeController_isRemoteStopped()
+//       reports which state it's currently in.
+//
+// WHY A SEPARATE FLAG, NOT THE SAME ONE AS isFaulted(): a hard-limit fault
+//       means something was actually detected wrong with the hardware --
+//       it latches on purpose, specifically so nobody can resume into the
+//       same hazard without confirming the hardware is actually safe
+//       first (see chargeController_remoteClearFault() below for how
+//       that confirmation now works remotely, not just via a physical
+//       reset). A remote stop is the opposite situation: nothing is
+//       wrong, an operator just wants charging paused for a while (e.g.
+//       the web dashboard's Stop button) and to be able to resume it
+//       again with no hardware access at all -- exactly like a SCADA
+//       operator remotely pausing a real power station. Reusing the
+//       fault flag for this would mean every routine remote pause could
+//       only be undone by a reset, which isn't the behavior anyone
+//       wants. The two flags are checked independently in
+//       chargeController_update() (fault first, so a real fault always
+//       wins), and remoteStop()/remoteResume() themselves never read or
+//       write the fault flag at all.
+// ---------------------------------------------------------------------------
+
+void chargeController_remoteStop();
+void chargeController_remoteResume();
+bool chargeController_isRemoteStopped();
+
+// ---------------------------------------------------------------------------
+// BLOCK 35: remote fault clear -- added 2026-11-24, at the user's
+// explicit request for a website "Reset" button.
+//
+// WHAT: chargeController_clearFault() clears the latched fault
+//       (faulted=false, faultReason=""), zeroes duty, and resets the
+//       pinned-at-ceiling timer -- but ALSO forces remoteStopped=true
+//       (even if it was already true), the same "never surprise anyone"
+//       boot-time safeguard setup() already applies. Clearing a fault
+//       NEVER auto-resumes charging -- the operator must ALSO click
+//       Resume (or type RESUME CHARGING) afterward, as a separate,
+//       deliberate step. D25 is left open (chargeController_update()'s
+//       own remoteStopped branch already keeps it that way every pass
+//       while stopped).
+//
+// WHY THIS IS A REAL WEAKENING OF THE ORIGINAL GUARANTEE, NOT JUST A NEW
+//       FEATURE: this module's fault latch was deliberately designed so
+//       a fault could ONLY be cleared via chargeController_init() -- a
+//       real power-cycle/reset, something that requires physical access
+//       to the board. That was the actual safety interlock: nobody could
+//       resume into the same hazard by clicking a button on a laptop
+//       across the room. A remote clear-fault button, even gated behind
+//       a confirmation dialog on the website asking "has this been
+//       physically checked?", is NOT the same guarantee -- it's asking
+//       the operator to self-report having checked, not verifying it.
+//       This is an accepted, deliberate tradeoff for convenience (see
+//       WebApi.cpp's /api/reset route and LaptopDashboard/'s Reset
+//       Fault button for where that confirmation actually lives), not a
+//       claim that it's as safe as the original physical-reset-only
+//       design.
+// ---------------------------------------------------------------------------
+
+void chargeController_clearFault();
+
 #endif

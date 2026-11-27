@@ -19,7 +19,10 @@ static const uint8_t relayPins[RELAY_COUNT] = {
   RELAY_LOAD_DATACENTER_PIN,   // index 2 -- matches RELAY_LOAD_DATACENTER
   RELAY_LOAD_EV_PIN,           // index 3 -- matches RELAY_LOAD_EV
   RELAY_LOAD_LED_LAMP_PIN,     // index 4 -- matches RELAY_LOAD_LED_LAMP
-  RELAY_LOAD_OTHER_PIN         // index 5 -- matches RELAY_LOAD_OTHER
+  RELAY_LOAD_OTHER_PIN,        // index 5 -- matches RELAY_LOAD_OTHER
+  RELAY_EXT_BATTERY_SOURCE_PIN,     // index 6 -- matches RELAY_EXT_BATTERY_SOURCE
+  RELAY_EXT_BATTERY_WINDMOTOR_PIN,  // index 7 -- matches RELAY_EXT_BATTERY_WINDMOTOR
+  RELAY_BOOST_OUTPUT_PIN       // index 8 -- matches RELAY_BOOST_OUTPUT
 };
 
 // ---------------------------------------------------------------------------
@@ -35,20 +38,20 @@ static const uint8_t relayPins[RELAY_COUNT] = {
 //       easy-to-get-backwards detail this module exists to hide from
 //       every other file that asks "is this relay on?".
 // ---------------------------------------------------------------------------
-static bool relayState[RELAY_COUNT] = { false, false, false, false, false, false };
+static bool relayState[RELAY_COUNT] = { false, false, false, false, false, false, false, false, false };
 
 // ---------------------------------------------------------------------------
 // BLOCK 3: relays_init()
 //
-// WHAT: Configures all 6 relay pins as outputs and forces every relay
+// WHAT: Configures all 9 relay pins as outputs and forces every relay
 //       OFF (de-energized) at startup.
 // HOW:  Loops over every index 0..RELAY_COUNT-1, calling pinMode() then
 //       reusing relays_setState() itself (instead of writing the pin
 //       translation logic twice) to actually turn each one off.
 // WHY:  Starting with everything OFF is the safe default -- we never
-//       want the solar panel, wind subsystem, or any demo load
-//       energized just because the board powered up, before anything
-//       has decided it should be.
+//       want the solar panel, wind subsystem, any demo load, or the
+//       battery/boost-output connection energized just because the
+//       board powered up, before anything has decided it should be.
 // ---------------------------------------------------------------------------
 void relays_init() {
   for (int i = 0; i < RELAY_COUNT; i++) {       // walk every relay index

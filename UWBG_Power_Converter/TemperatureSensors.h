@@ -4,8 +4,9 @@
 // ---------------------------------------------------------------------------
 // TEMPERATURE SENSORS MODULE (public interface)
 //
-// WHAT: Reads the two DS18B20 probes monitoring the GaN switch and the
-//       boost inductor -- the two hottest components in the power stage.
+// WHAT: Reads the two DS18B20 probes monitoring the boost GaN switch and
+//       the buck GaN switch -- one at each transistor. No inductor probe
+//       exists in this design.
 //
 // HOW:  temperatureSensors_init() brings up the 1-Wire bus. Call it once
 //       from setup(). temperatureSensors_update() must be called every
@@ -36,9 +37,9 @@
 // ---------------------------------------------------------------------------
 
 struct TemperatureReading {
-  float ganSwitchTemp_C;    // GaN switch probe reading, degrees Celsius
-  float inductorTemp_C;     // Boost inductor probe reading, degrees Celsius
-  bool  valid;              // False if either probe didn't respond -- don't trust the values if so
+  float boostGanSwitchTemp_C;  // Boost GaN switch probe reading, degrees Celsius
+  float buckGanSwitchTemp_C;   // Buck GaN switch probe reading, degrees Celsius
+  bool  valid;                 // False if either probe didn't respond -- don't trust the values if so
 };
 
 void temperatureSensors_init();

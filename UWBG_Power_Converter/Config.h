@@ -15,89 +15,75 @@
 //       here once instead of hunting through every module that uses it.
 // ---------------------------------------------------------------------------
 
-#define INA226_SOLAR_ADDR   0x40    // Solar array output sensor, A0=A1=GND
 #define INA226_SHUNT_OHMS   0.010   // CJMCU-226 board shunt resistor value
-#define INA226_MAX_AMPS     2.0     // Expected major-path current, per block diagram (0-2A)
+
+// WHAT: INA226_MAX_AMPS feeds setResistorRange() for EVERY INA226 in the
+//       system (all 9 channels behind the mux, Sensors.cpp) -- it sets
+//       each chip's internal calibration register, which determines the
+//       range of current its ADC can represent at all.
+// WHY RAISED 2026-11-23 (2.0 -> 5.0): a real current reading will
+//       silently clip/saturate at whatever this is set to -- it doesn't
+//       fault or warn, it just stops changing. Confirmed on the bench:
+//       the battery-side sensor pinned at exactly -2.00A, never moving,
+//       while the buck stage's real input current (output current x
+//       duty ratio, roughly 4.2A x 54% ~= 2.3A) was actually above the
+//       old 2.0A ceiling this constant set. Now that BUCK_HARD_LIMIT_MAX_CURRENT_A
+//       allows up to 4.5A on the load side, every channel needs headroom
+//       above that too, not just the one that happened to clip first.
+//       5.0A costs some resolution (each ADC count represents more
+//       amps), but that's still far finer than this project's sensors
+//       need to resolve meaningfully.
+#define INA226_MAX_AMPS     5.0
 
 // ---------------------------------------------------------------------------
-// BLOCK 6: battery/charge-output sensor address
+// BLOCK 6-17 (superseded): all 8 sensors now behind the TCA9548A mux
 //
-// WHAT: I2C address of the second INA226, placed at the boost converter's
-//       output (battery/charging side) instead of the solar array.
+// WHAT: Every INA226 in the system -- solar, wind, external battery,
+//       boost output (what used to be called "battery/charge-output",
+//       same physical point, just renamed to match the 8-point plan),
+//       and 4 individual load sensors (data center, EV, LED lamp,
+//       other) -- now sits behind a TCA9548A I2C multiplexer, one per
+//       channel. None of them are directly on the main bus anymore.
+//       There is no "common DC bus" sensor in this design -- it was
+//       dropped; Efficiency.cpp now sums solar + wind power as its
+//       input-power figure instead of reading a dedicated sensor for it.
 //
-// HOW:  Each INA226 board's address is set by two solder-jumper pins (A0,
-//       A1). The default (both tied to GND) is 0x40 -- already used by the
-//       solar sensor -- so this second board needs a DIFFERENT address or
-//       both sensors would collide on the I2C bus. Per the INA226 address
-//       table, bridging the A0 jumper to VS (instead of GND) gives 0x41.
-//       Verify this against your specific board's silkscreen/datasheet once
-//       it's in hand -- the jumper labeling can vary slightly by supplier.
+// HOW:  TCA9548A_ADDR is the mux chip's OWN address (0x70, A0-A2 to
+//       GND) -- what the Giga actually talks to first. Each
+//       MUX_CHANNEL_* constant is which of the mux's 8 channels that
+//       sensor is wired to. Sensors.cpp's selectMuxChannel(channel)
+//       must be called before any I2C transaction aimed at a given
+//       sensor, every time, since the mux only routes to whichever
+//       channel was selected last -- there's no "select once at boot
+//       and forget."
 //
-// WHY:  The CC/CV charging algorithm regulates the actual current/voltage
-//       going INTO the battery, not the solar array's output -- those two
-//       are different once the boost converter is stepping voltage/current
-//       up between them. This second, independent measurement point is what
-//       it controls against.
+//       Since nothing sits directly on the main bus anymore (solar used
+//       to be the one exception, at direct 0x40 -- not true anymore),
+//       every sensor behind the mux can safely use the SAME factory-
+//       default address (INA226_MUXED_ADDR, 0x40) -- the mux's
+//       per-channel isolation is what keeps them from colliding, not
+//       distinct addresses. This is simpler than the old scheme, where
+//       four different addresses had to be jumper-set by hand.
+//
+// NOT YET CONFIRMED: whether every sensor's address jumper was actually
+//       reset to the factory default (0x40) when it was moved behind
+//       the mux, or whether some still carry their old jumper-set
+//       address (0x41/0x42/0x43/0x44) from before. sensors_init() probes
+//       each channel for a device at 0x40 AND at the old address that
+//       used to belong there, printing what it actually finds -- this
+//       gets confirmed from real hardware instead of assumed.
 // ---------------------------------------------------------------------------
-#define INA226_BATTERY_ADDR 0x41   // Battery/charge-output sensor, A0 jumper set to VS
+#define TCA9548A_ADDR       0x70
+#define INA226_MUXED_ADDR   0x40   // Factory default -- used by every sensor behind the mux now
 
-// ---------------------------------------------------------------------------
-// BLOCK 11: wind branch sensor address
-//
-// WHAT: I2C address of the third INA226, placed on the wind branch (after
-//       the wind SB540 isolation diode, before the common DC bus) --
-//       mirrors the solar branch's own isolation-diode/sensor arrangement.
-//
-// WHY:  Same reasoning as the battery sensor: this needs its own unique
-//       address so it doesn't collide with the solar (0x40) or battery
-//       (0x41) sensors on the shared I2C bus. Per the INA226 address table,
-//       bridging the A0 jumper to SDA (instead of GND or VS) gives 0x42.
-//       Verify against your specific board once it's in hand.
-// ---------------------------------------------------------------------------
-#define INA226_WIND_ADDR 0x42   // Wind branch sensor, A0 jumper set to SDA
-
-// ---------------------------------------------------------------------------
-// BLOCK 15: common DC bus sensor address
-//
-// WHAT: I2C address of the fourth INA226, placed on the common DC bus --
-//       AFTER both isolation diodes combine the solar and wind branches,
-//       right before the boost converter's actual input.
-//
-// WHY:  Same reasoning as the other added sensors: needs its own unique
-//       address (0x40/0x41/0x42 already taken). Per the INA226 address
-//       table, bridging the A0 jumper to SCL gives 0x43. Verify against
-//       your specific board once it's in hand.
-//
-//       This sensor also feeds Efficiency.cpp as the boost converter's
-//       input power.
-// ---------------------------------------------------------------------------
-#define INA226_COMMONBUS_ADDR 0x43   // Common DC bus sensor, A0 jumper set to SCL
-
-// ---------------------------------------------------------------------------
-// BLOCK 17: load sensor address -- PLACEHOLDER, no hardware location yet
-//
-// WHAT: I2C address reserved for a fifth INA226, intended to measure power
-//       delivered to the "model loads" (home/EV/data-center demo loads per
-//       the block diagram) downstream of the buck converter.
-//
-// HOW:  Per the INA226 address table, A1=VS / A0=GND gives 0x44 -- the next
-//       unused combination after 0x40/0x41/0x42/0x43. Verify against your
-//       specific board once wired.
-//
-// WHY THIS IS A PLACEHOLDER: the buck converter (12.8V battery -> 5V bus)
-//       is still an undecided hardware choice in the block diagram --
-//       switch, inductor, diode, and driver are all still blank. That means
-//       there is currently no physical "buck converter output" node to
-//       attach this sensor to. This address and the read function below
-//       exist so the code pattern is ready -- wiring it up later, once the
-//       buck converter exists, should be a quick repeat of the same steps
-//       used for the other four sensors, not a new design exercise. Until
-//       then, sensors_readLoad() will return whatever a disconnected/
-//       nonexistent sensor returns (see sensors_isBatterySensorConnected()
-//       for how to tell "not really there" apart from "reading zero") --
-//       don't trust these numbers for anything yet.
-// ---------------------------------------------------------------------------
-#define INA226_LOAD_ADDR 0x44   // Load sensor (PLACEHOLDER), A1 jumper set to VS
+#define MUX_CHANNEL_SOLAR        0
+#define MUX_CHANNEL_WIND         1
+#define MUX_CHANNEL_EXT_BATTERY  2
+#define MUX_CHANNEL_BOOST_OUTPUT 3   // aka "battery" -- same point ChargeController.cpp has always regulated against
+#define MUX_CHANNEL_LOAD1        4   // Data center demo load
+#define MUX_CHANNEL_LOAD2        5   // EV charging demo load
+#define MUX_CHANNEL_LOAD3        6   // LED lamp demo load
+#define MUX_CHANNEL_LOAD4        7   // Other demo load
 
 // ---------------------------------------------------------------------------
 // BLOCK 4: loop timing
@@ -224,7 +210,8 @@
 // BLOCK 22: temperature sensor pin
 //
 // WHAT: The Giga pin carrying the 1-Wire bus for the two DS18B20
-//       temperature probes (GaN switch and boost inductor).
+//       temperature probes -- one at the boost GaN switch, one at the
+//       buck GaN switch. No inductor probe exists in this design.
 //
 // HOW:  DS18B20 uses 1-Wire, not I2C -- unlike the INA226 sensors, both
 //       probes share this ONE pin (plus GND and 3.3V), distinguished by
@@ -243,29 +230,36 @@
 // ---------------------------------------------------------------------------
 // BLOCK 23: thermal safety limits
 //
-// WHAT: Maximum safe temperatures (Celsius) for the GaN switch and boost
-//       inductor before ChargeController trips a fault, same pattern as
-//       the voltage/current hard limits above.
+// WHAT: Maximum safe temperatures (Celsius) for the boost GaN switch and
+//       the buck GaN switch before their respective controller trips a
+//       fault, same pattern as the voltage/current hard limits above. No
+//       inductor probe exists in this design, so there's no corresponding
+//       limit for one.
 //
 // HOW:  These are conservative starting values, NOT taken from a specific
-//       datasheet thermal-derating calculation -- the GaN switch
-//       (TP65H150G4PS) and inductor (TDK SPM10065VT) both have junction/
-//       core ratings well above 85C, but we're measuring board/case
+//       datasheet thermal-derating calculation -- the boost GaN switch
+//       (TP65H150G4PS) and the buck GaN switch (EPC2204) both have
+//       junction ratings well above 85C, but we're measuring board/case
 //       temperature near each part with an external probe, not the actual
-//       junction or core temperature, so a lower trip point gives real
-//       margin against thermal damage. TUNE THESE once you have real bench
-//       data on how hot each part actually runs at normal operating duty
+//       junction temperature, so a lower trip point gives real margin
+//       against thermal damage. TUNE THESE once you have real bench data
+//       on how hot each part actually runs at normal operating duty
 //       cycles -- the same spirit as CHARGE_DUTY_STEP_PERCENT being an
 //       untested starting guess until proven on hardware.
+//       HARD_LIMIT_MAX_BUCK_GAN_TEMP_C reuses the same 85.0 starting
+//       value as the boost GaN switch even though it's a different part
+//       (EPC2204, not TP65H150G4PS) -- there's no part-specific bench
+//       data yet to justify a different number.
 //
-// WHY:  This extends chargeController_checkHardLimits() (Block 16) to also
-//       cover thermal faults, using the exact same fault-latch mechanism
-//       and the same "runs in both manual and automatic mode" reasoning --
-//       a person in manual test mode has no other protection against
-//       driving the GaN switch into an overtemperature condition either.
+// WHY:  This extends chargeController_checkHardLimits() (Block 16) and
+//       buckController_checkHardLimits() (BuckController.h) to also cover
+//       thermal faults, using the exact same fault-latch mechanism and the
+//       same "runs in both manual and automatic mode" reasoning -- a person
+//       in manual test mode has no other protection against driving either
+//       GaN switch into an overtemperature condition either.
 // ---------------------------------------------------------------------------
 #define HARD_LIMIT_MAX_GAN_TEMP_C       85.0
-#define HARD_LIMIT_MAX_INDUCTOR_TEMP_C  85.0
+#define HARD_LIMIT_MAX_BUCK_GAN_TEMP_C  85.0
 
 // ---------------------------------------------------------------------------
 // BLOCK 24: temperature sensor timing
@@ -325,7 +319,7 @@
 //       charge). Set this back to false once ready to test the full closed
 //       loop with real sensors.
 // ---------------------------------------------------------------------------
-#define MANUAL_PWM_TEST_MODE true
+#define MANUAL_PWM_TEST_MODE false
 
 // ---------------------------------------------------------------------------
 // BLOCK 12: display + touch pin assignments
@@ -374,13 +368,13 @@
 // ---------------------------------------------------------------------------
 // BLOCK 19: touch polling interval
 //
-// WHAT: How often (in milliseconds) the touch controller is checked for a tap
-//        on the tab bar.
-//
-// WHY:  Checking every loop() pass would flood the I2C bus. 100 ms still
-//       feels instant to a person tapping the screen.
+// A single FT6336U burst samples touch state and coordinates together.
+#define DISPLAY_TOUCH_POLL_INTERVAL_MS 16
+
 // ---------------------------------------------------------------------------
-#define DISPLAY_TOUCH_POLL_INTERVAL_MS 100
+// BLOCK 19b: FT6336U touch detection threshold, written to register 0x80.
+// Keep the existing threshold while tuning input timing and filtering.
+#define TOUCH_SENSITIVITY_THRESHOLD 20
 
 // ---------------------------------------------------------------------------
 // BLOCK 14: efficiency calculation threshold
@@ -398,43 +392,68 @@
 #define EFFICIENCY_MIN_INPUT_POWER_W 0.1
 
 // ---------------------------------------------------------------------------
-// BLOCK 25: relay control pins (solar / wind / load switching)
+// BLOCK 25: relay control pins (solar / wind / load / boost-output / ext-battery switching)
 //
-// WHAT: Six digital output pins, each driving one channel of the ELEGOO
-//       8-channel relay module -- these replace what was originally planned
-//       as 6 manually-flipped toggle switches. Instead of a person flipping
-//       a physical switch, Arduino drives these pins HIGH/LOW, and the
-//       relay module's optocoupler + transistor on that channel does the
-//       actual switching of the real circuit.
+// WHAT: Nine digital output pins total -- but only 8 are physically wired
+//       right now. RELAY_LOAD_OTHER_PIN (the 4th load slot) is a reserved
+//       placeholder, same as the old Load INA226 slot was -- so today's
+//       real channel count is solar(1) + wind(1) + 3 current loads(3) +
+//       boost-output(1) + ext-battery-source(1) + ext-battery-windmotor(1)
+//       = 8, which fits exactly on one ELEGOO 8-channel relay module. When
+//       the 4th load is physically added later, that's a 9th channel --
+//       it will need a second relay module (or a freed-up channel), not
+//       this one, since this board is already full once all 8 of today's
+//       channels are wired.
 //
 // HOW:  Each pin feeds one relay module channel's logic input (the "VCC"
 //       side of the module, NOT "JD-VCC" -- the module's two power rails
 //       are split so the Giga's 3.3V GPIO only ever talks to the
 //       optocoupler, never the 5V relay coil current itself; see
 //       01-Wiring-and-Assembly.md for the full jumper-removal wiring note).
-//       Picked pins 4, 5, 12, 22, 23, 24 -- plain digital pins, no PWM or
-//       hardware-timer requirement, and none of them collide with anything
-//       already in use: gate drive is 11, temp probes are 2, I2C is 20/21,
-//       display/touch use 3, 6, 7, 8, 9, 10, and the display's SPI uses the
-//       Giga's fixed main-header pins (D89-D91).
+//       Picked pins 4, 5, 12, 22, 23, 24, 25, 26, 27 -- plain digital pins,
+//       no PWM or hardware-timer requirement, and none of them collide with
+//       anything already in use: gate drive is 11, temp probes are 2, I2C
+//       is 20/21, display/touch use 3, 6, 7, 8, 9, 10, and the display's
+//       SPI uses the Giga's fixed main-header pins (D89-D91).
 //
 // WHY:  Named here, one per switching location, for the same reason as
 //       every other pin constant in this file -- one place to check or
-//       change the wiring plan. The grouping (solar / wind / 4 loads)
-//       matches the final switch-location decision: the original 14-switch
-//       manual-toggle plan (wind drive motor + 4 individual generators +
-//       8 other disconnect points) was replaced by just these 6 Arduino-
-//       controlled points, with everything else (battery disconnect, master
-//       power, etc.) staying a manual physical switch since those are
-//       either bench-test disconnects or things the charge controller needs
-//       to stay connected to function.
+//       change the wiring plan. The grouping (solar / wind / 4 loads) was
+//       the original decision: the full 14-switch manual-toggle plan (wind
+//       drive motor + 4 individual generators + 8 other disconnect points)
+//       was replaced by just those 6 Arduino-controlled points, leaving the
+//       battery/boost-output connection as a manual physical switch -- the
+//       reasoning at the time being that the charge controller needs it
+//       connected to function.
+//
+//       RELAY_BOOST_OUTPUT_PIN reverses that specific call: with nothing
+//       actively boosting (0% duty, faulted, or remote-stopped), the boost
+//       stage's input and output are effectively the same node -- there's
+//       no switching happening to hold them apart. Solar's own voltage adds
+//       on top of that straight-through path, which can push the combined
+//       voltage over 15V even though no single source is anywhere near that
+//       on its own. A relay that physically opens the battery connection
+//       whenever charging isn't actively running (see ChargeController.cpp)
+//       is the only way to actually prevent that, the same way the UNO
+//       bench rig's BOOST_RELAY_PIN already does on Boost_Converter_Test.ino.
+//
+//       RELAY_EXT_BATTERY_SOURCE_PIN / RELAY_EXT_BATTERY_WINDMOTOR_PIN are
+//       new, direct-operator-control relays (no automatic override, same
+//       as solar/wind): one connects the external battery to the common
+//       bus as a power source, the other sends external-battery power to
+//       a motor that spins the wind turbine to simulate wind input. Unlike
+//       the 4 load relays, neither depends on LOAD_ENABLE_MIN_BATTERY_POWER_W
+//       -- they're sources/drive circuits, not loads being shed.
 // ---------------------------------------------------------------------------
 #define RELAY_SOLAR_PIN              4    // Solar array -> common bus
 #define RELAY_WIND_PIN               5    // Whole wind subsystem (drive motor + generators) -> common bus
 #define RELAY_LOAD_DATACENTER_PIN    12   // Data center demo load
 #define RELAY_LOAD_EV_PIN            22   // EV charging demo load
 #define RELAY_LOAD_LED_LAMP_PIN      23   // LED lamp demo load
-#define RELAY_LOAD_OTHER_PIN         24   // Other / general demonstration load
+#define RELAY_LOAD_OTHER_PIN         24   // Other / general demonstration load -- 4th load slot; not physically wired yet, same placeholder status as the old Load INA226 slot
+#define RELAY_BOOST_OUTPUT_PIN       25   // Battery/boost-output disconnect -- open unless charging is actively running (see WHY above)
+#define RELAY_EXT_BATTERY_SOURCE_PIN     26   // External battery -> common bus, as a power source (direct operator control, same as solar/wind -- no automatic override)
+#define RELAY_EXT_BATTERY_WINDMOTOR_PIN  27   // External battery -> wind-drive motor, to spin the turbine and simulate wind input (direct operator control)
 
 // ---------------------------------------------------------------------------
 // BLOCK 26: relay logic sense
@@ -521,39 +540,164 @@
 #define BUCK_PWM_FREQUENCY_HZ 100000UL
 
 // ---------------------------------------------------------------------------
-// BLOCK 30: buck converter -- CV/CC regulation targets
+// BLOCK 29a: buck gate driver enable pin
 //
-// WHAT: The buck stage's control targets -- NOT a symmetric CC-then-CV
+// WHAT: The buck stage's gate driver has a hardware enable pin, separate
+//       from the PWM signal above -- unlike the boost stage's TC4427,
+//       which has no such pin at all (just INA/INB/VDD/GND/OUTA/OUTB).
+//
+// HOW:  Driven from a Giga GPIO (D13 -- the onboard-LED pin, otherwise
+//       unused by this project) instead of a direct hardware tie to the
+//       driver's own VDD. Firmware sets it HIGH once in buck_init() and
+//       never changes it -- there's no logic anywhere that currently
+//       drives this LOW. A direct wire to VDD would do the same job with
+//       zero firmware involved; this project uses a GPIO instead so the
+//       enable line is explicitly initialized (same "known safe starting
+//       state at boot" philosophy as relays_init() forcing every relay
+//       OFF, rather than trusting an unconfigured pin's power-up float
+//       state) and so a future safety interlock could pull it low in
+//       software without new wiring, if one's ever added -- none exists
+//       yet; this is "always high," not an active safety check.
+//
+// WHY D13 SPECIFICALLY: confirmed free in 00-Pin-Map-Reference.md's
+//       "What's still free" list before picking it -- it drives the
+//       Giga's onboard LED when used as a plain GPIO, which is harmless
+//       here (the LED will just light up, not a conflict with anything).
+// ---------------------------------------------------------------------------
+#define BUCK_ENABLE_PIN 13
+
+// WHY THESE REUSE TIM8_CLOCK_HZ'S MEASURED VALUE, NOT A FRESH GUESS: TIM1
+// and TIM8 are both "APB2 group" timers on the STM32H7 clock tree, which
+// share the same timer-kernel-clock doubling rule described above for
+// TIM8 -- so TIM1's actual kernel clock should also be 240MHz. This is a
+// reasonable inference from the chip's documented clock architecture
+// (not a per-pin fact that varies, unlike the AF number in
+// BuckConverter.cpp), but it has NOT been independently measured on TIM1
+// the way TIM8_CLOCK_HZ was. Confirm with the same kind of diagnostic
+// sketch used for TIM8 before fully trusting the resulting frequency.
+#define BUCK_PWM_PERIOD_TICKS (TIM8_CLOCK_HZ / BUCK_PWM_FREQUENCY_HZ)   // 2400 ticks per period, same math as the boost converter
+#define BUCK_PWM_ARR_VALUE    (BUCK_PWM_PERIOD_TICKS - 1)               // Timer counts 0..ARR, so ARR = period - 1
+
+// ---------------------------------------------------------------------------
+// BLOCK 30: buck converter -- CV regulation target
+//
+// WHAT: The buck stage's control target -- NOT a symmetric CC-then-CV
 //       charge profile like the boost converter's battery charging.
-//       This is CV-with-a-ceiling: BuckController.cpp holds 5.0V as the
-//       normal, moment-to-moment target (whatever current that takes,
-//       determined entirely by what's plugged into the load bus), and
-//       only backs off voltage to cap current at BUCK_CC_CEILING_A if
-//       combined load demand tries to exceed it.
+//       BuckController.cpp holds 5.0V as the moment-to-moment target,
+//       whatever current that takes, determined entirely by what's
+//       plugged into the load bus.
 //
 // HOW:  BUCK_TARGET_VOLTAGE_V = 5.0 matches the block diagram's 12.8V->5V
 //       load bus (the LTspice sim's ~4.7-4.8V settled output reflects
 //       diode/inductor losses at that specific operating point -- 5.0V is
 //       the real target, not the lossy sim result).
 //
-//       BUCK_CC_CEILING_A = 2.0 is a calculated total, not a guess: EV
-//       charger (~1A via TP4056) + data center (~0.25A) + LED lamp
-//       (~0.15A) + other (~0.2A) = 1.6A, rounded up to 2.0A for margin --
-//       same ~50% headroom pattern as the boost converter's hard limits
-//       (1.0A CC target -> 1.5A hard limit). TUNE the three placeholder
-//       load estimates once real devices are chosen for data center/LED
-//       lamp/other.
+// UPDATED 2026-11-23 -- NO MORE SOFT CURRENT CEILING: this used to also
+//       define BUCK_CC_CEILING_A, a software cap that backed off duty
+//       early once load current reached it, regardless of how far below
+//       5.0V the voltage still was. Bench testing with the actual demo
+//       loads showed that ceiling (first 2.0A, then raised to 3.0A)
+//       binding before voltage ever reached 5.0V -- it settled short at
+//       ~3.7V/2.0A, then ~4.3V/3.0A. The user confirmed the real loads
+//       are rated for 5V and the higher current that implies, and asked
+//       for the current to not be limited at all, so the soft ceiling
+//       was removed entirely from BuckController.cpp -- see
+//       BuckController.h/.cpp. BUCK_HARD_LIMIT_MAX_CURRENT_A below is now
+//       the ONLY thing that can still stop this loop from reaching
+//       5.0V, and it's a hard fault (full shutdown), not a graceful cap.
 //
 // WHY THIS MEANS A COMPONENT CHANGE, NOT JUST A FIRMWARE NUMBER: the
 //       1N5819 diode in the current LTspice sim is only rated ~1A --
-//       undersized for a 2.0A ceiling. Swap it for an SB540 (5A/40V,
+//       undersized even for BUCK_HARD_LIMIT_MAX_CURRENT_A (now back down
+//       to 3.0A, see BLOCK 33 below). Swap it for an SB540 (5A/40V,
 //       already used elsewhere in this project for the solar/wind
-//       isolation diodes) before trusting this on real hardware. This
-//       constant describes what the FIRMWARE should target; it doesn't
-//       by itself make the current hardware capable of delivering it.
+//       isolation diodes -- comfortably rated above 3.0A) before
+//       trusting this on real hardware. This constant describes what
+//       the FIRMWARE should target; it doesn't by itself make the
+//       current hardware capable of delivering it.
 // ---------------------------------------------------------------------------
 #define BUCK_TARGET_VOLTAGE_V 5.0
-#define BUCK_CC_CEILING_A     2.0
+
+// ---------------------------------------------------------------------------
+// BLOCK 33: buck converter -- stabilizing control-loop tuning and hard
+// safety limits, same layered pattern as the boost converter's CHARGE_*
+// constants (Block 7) and HARD_LIMIT_* constants (Block 16).
+//
+// WHAT: BUCK_STEP_COARSE_PERCENT/BUCK_STEP_FINE_PERCENT/BUCK_FINE_THRESHOLD_V/
+//       BUCK_DEADBAND_V tune HOW the control loop approaches
+//       BUCK_TARGET_VOLTAGE_V: a bigger step while far from target (gets
+//       there quickly), a smaller step once close (avoids overshoot), and
+//       a deadband right at target where duty is left alone completely
+//       (so it actually settles instead of perpetually correcting by at
+//       least one step forever). BUCK_HARD_LIMIT_MAX_VOLTAGE_V/
+//       BUCK_HARD_LIMIT_MAX_CURRENT_A are the absolute ceiling, independent
+//       of the control loop, that trips a latched fault.
+//
+// HOW:  These exact step/deadband values were bench-validated on a
+//       standalone Uno test rig (Buck_Converter_Test.ino) targeting the
+//       same 5.0V this project's real buck stage targets -- confirmed on
+//       real hardware to settle cleanly instead of oscillating, so they
+//       transfer directly rather than being a fresh guess. The hard
+//       limits are NOT bench-validated -- they're placeholders.
+//       UPDATED 2026-11-23: there is no more software CC ceiling to size
+//       these against (removed from BuckController.cpp at the user's
+//       request -- see BLOCK 30 above), so BUCK_HARD_LIMIT_MAX_CURRENT_A
+//       is now a standalone safety backstop rather than "ceiling + 50%".
+//       UPDATED AGAIN 2026-11-23: lowered from 4.5A to 3.0A at the
+//       user's explicit request, as a hard cutoff, not a graceful cap --
+//       real bench current at the 5.0V target was already ~4.2A, so
+//       this means normal operation at full target voltage under real
+//       load WILL trip this fault and shut the buck stage down, rather
+//       than settling at a lower voltage. That's the deliberate tradeoff
+//       of a hard limit below what the real load actually draws: TUNE
+//       this (or bring back a graceful ceiling in BuckController.cpp)
+//       once the real load's actual current draw is something this
+//       project wants to run at continuously, not just protect against.
+//       5.0V target -> 6.0V hard limit on voltage is unchanged.
+//
+// WHY A SEPARATE DEADBAND/STEP SCHEME FROM THE BOOST CONVERTER'S: the
+//       boost converter's CHARGE_DUTY_STEP_PERCENT is a single fixed
+//       step with no deadband -- it has the same steady-state ripple
+//       this scheme was specifically built to avoid. Rather than giving
+//       boost the same upgrade here (a separate, deliberate choice, not
+//       an oversight), this keeps the buck stage's refinement scoped to
+//       where it was actually proven out on the bench first.
+// ---------------------------------------------------------------------------
+#define BUCK_STEP_COARSE_PERCENT   0.5
+#define BUCK_STEP_FINE_PERCENT     0.1
+#define BUCK_FINE_THRESHOLD_V      0.2
+#define BUCK_DEADBAND_V            0.02
+
+// WHAT: BUCK_STEP_INTERVAL_MS -- the minimum time between duty-cycle
+//       steps, separate from the step SIZE above.
+// WHY:  loop() runs far faster than this control loop needs -- without
+//       a time-based floor, a full 0-80% ramp (160 steps at
+//       BUCK_STEP_COARSE_PERCENT) completes within a tiny fraction of a
+//       second on the Giga's much faster clock, which looks and behaves
+//       like an instant jump to full output rather than a ramp (this
+//       same unthrottled code looked fine on the much slower UNO, since
+//       its own loop() speed happened to space the steps out). Set to
+//       100ms to exactly match CONTROL_INTERVAL_MS from the
+//       bench-validated UNO rig (Buck_Converter_Test.ino) -- same
+//       real-world pacing that was already proven to settle cleanly on
+//       real hardware, not a fresh guess.
+// HOW:  Gates buckController_update()'s actual stepping logic, NOT
+//       buckController_checkHardLimits() -- that still runs every single
+//       loop() pass, completely unthrottled, same as always. Only the
+//       cosmetic/comfort pacing of normal regulation is slowed down;
+//       the independent safety net is not.
+#define BUCK_STEP_INTERVAL_MS      100
+
+#define BUCK_HARD_LIMIT_MAX_VOLTAGE_V 6.0
+// BUCK_HARD_LIMIT_MAX_CURRENT_A -- REMOVED FROM ENFORCEMENT 2026-11-24:
+// buckController_checkHardLimits() (BuckController.cpp) no longer checks
+// current at all, at the user's explicit request, now that more loads
+// have been added and their combined draw is expected to exceed this
+// value. Left defined only as a record of the old number in case current
+// limiting is ever reintroduced -- nothing in the firmware reads it any
+// more.
+#define BUCK_HARD_LIMIT_MAX_CURRENT_A 3.0
+#define BUCK_MAX_DUTY_PERCENT         80.0   // Same safety ceiling and reasoning as the boost converter's CHARGE_MAX_DUTY_PERCENT
 
 // ---------------------------------------------------------------------------
 // BLOCK 31: WiFi dashboard -- network credentials, server port, and login
@@ -598,10 +742,56 @@
 //       TIM8 code was treated before its own oscilloscope confirmation --
 //       plausible, not yet proven.
 // ---------------------------------------------------------------------------
-#define WIFI_SSID          "YOUR_WIFI_NETWORK_NAME_HERE"
-#define WIFI_PASSWORD      "YOUR_WIFI_PASSWORD_HERE"
+// UPDATED 2026-11-24: now a short LIST of candidate networks instead of
+// one fixed SSID/password -- attemptWifiConnect() (WebDashboard.cpp)
+// tries each in order and stops at the first one that actually connects,
+// then prints which one it joined over Serial. Useful when switching
+// between e.g. a phone hotspot and a home router without reflashing: the
+// board just picks whichever one is actually in range, and whoever's
+// running the monitoring laptop/phone joins THAT network (check the
+// Serial Monitor at boot to see which one won). Leave a slot's SSID as
+// "" (empty) if you only want to configure one network -- it's skipped.
+#define WIFI_SSID_1        "Redmi"
+#define WIFI_PASSWORD_1    "ashok123"
+#define WIFI_SSID_2        "Avash"
+#define WIFI_PASSWORD_2    "87654321"
+#define WIFI_HOSTNAME      "UWBG-PowerConverter"   // Shown as the connected device's name on the hotspot/router side (DHCP hostname) -- MbedSocketClass::setHostname(), called before WiFi.begin()
+
+// UPDATED 2026-11-23: replaced the old bounded "give up after N attempts"
+// scheme with an unbounded retry loop -- see
+// webDashboard_init()/wifiConnect_update() in WebDashboard.cpp. A
+// hotspot connection can be flaky for reasons outside this firmware's
+// control (e.g. an iPhone hotspot band-steering between 2.4GHz/5GHz per
+// attempt) -- giving up permanently after 3 tries meant a bad roll of
+// that dice could strand the dashboard until a manual reset, for a
+// feature that's explicitly a bonus view, not required operation.
+//
+// WIFI_TIMEOUT_MS feeds WiFi.setTimeout() -- this library's WiFi.begin()
+// is NOT async (confirmed by reading WiFi.cpp: it calls the underlying
+// wifi_if->connect(), which blocks until success/failure/this timeout).
+// The library's own default is only 7000ms, which was too short for a
+// real handshake against a phone hotspot (confirmed on the bench) -- it
+// was first raised to 15000ms to fix that.
+//
+// LOWERED 2026-11-24 from 15000 to 10000: while WiFi.begin() blocks,
+// EVERYTHING in loop() is frozen -- including the hard-limit safety
+// checks, thermal protection, and the fault-driven relay shutdown. With
+// 2 candidate networks (Config.h's WIFI_SSID_1/2), a worst-case
+// reconnect attempt (both fail) used to freeze the entire control loop
+// for up to 30 seconds with zero safety monitoring running at all. This
+// is a deliberate, partial mitigation, not a fix -- the real fix would
+// move the control loop to the GIGA's second CPU core so WiFi can never
+// touch it at all (a much bigger restructuring, not done here). Picked
+// 10000ms specifically because it's still comfortably above the
+// 7000ms default already shown to be too short, while cutting the
+// worst-case blind window to 20s (down from 30s) -- a real trade, not a
+// free win: shortening this further risks reintroducing the original
+// false "can't connect" failures this value was raised to fix in the
+// first place.
+#define WIFI_TIMEOUT_MS          10000   // How long ONE connection attempt (WiFi.begin() itself) is allowed to block before giving up
+#define WIFI_RETRY_INTERVAL_MS   20000   // How long to wait after a failed attempt before trying again -- repeats forever, not a bounded count
 #define WEB_DASHBOARD_PORT 80
 #define DASHBOARD_USERNAME "admin"
-#define DASHBOARD_PASSWORD "YOUR_DASHBOARD_PASSWORD_HERE"
+#define DASHBOARD_PASSWORD "uwbg2026"
 
 #endif

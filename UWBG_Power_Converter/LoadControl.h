@@ -8,8 +8,9 @@
 //
 // WHAT: Tracks two separate things per relay:
 //         "desired"  -- what the operator asked for, via the touchscreen's
-//                        Relays tab (RELAY_SOLAR and RELAY_WIND have no
-//                        further check -- desired IS what happens).
+//                        Relays tab (RELAY_SOLAR, RELAY_WIND, and the 2
+//                        external-battery relays have no further check --
+//                        desired IS what happens).
 //         "actual"   -- what's really energized right now (just a mirror
 //                        of Relays.cpp's own state -- see loadControl_getActual()).
 //       For the 4 demo load relays (data center, EV, LED lamp, other),
@@ -29,6 +30,18 @@
 //       also the one place that knows the load relays have an automatic
 //       override and the solar/wind relays don't -- nothing else in the
 //       firmware needs to know that distinction.
+//
+// UPDATED 2026-11-24: loadControl_update() now ALSO forces every one of
+//       these 8 relays open immediately whenever chargeController_
+//       isFaulted() or buckController_isFaulted() is true, regardless of
+//       desired state or power availability -- added at the user's
+//       explicit request after noticing a hard-limit fault only ever
+//       opened RELAY_BOOST_OUTPUT (D25), leaving solar/wind/external-
+//       battery/loads sitting in whatever state the operator last set
+//       them to. This overrides what gets WRITTEN to the relays only --
+//       desiredState[] itself is untouched, so once a fault is cleared
+//       (a physical reset; faults never clear themselves) every relay
+//       picks back up from the operator's last actual intent.
 // ---------------------------------------------------------------------------
 
 void loadControl_init();                                 // Resets all "desired" states to OFF

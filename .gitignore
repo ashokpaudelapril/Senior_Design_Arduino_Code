@@ -8,8 +8,36 @@ Adafruit_ST7796S_kbv-master.zip
 # MCUXpresso IDE auto-generated support files
 .mcuxpressoide_packages_support/
 
+# LaptopDashboard (Python/Flask app) -- local virtualenv, bytecode cache,
+# and the saved Giga IP (machine-specific runtime state, not code)
+LaptopDashboard/.venv/
+LaptopDashboard/giga_config.json
+**/__pycache__/
+*.pyc
+
+# PublicDashboard lives in its own dedicated repo (simpler GitHub Pages
+# setup, and keeps "public-facing demo page" separate from this
+# engineering repo's course docs/PCB files/etc.) -- not tracked here.
+PublicDashboard/
+
 # Scratch/upload screenshots, not organized documentation
 119675aa-6bd2-44ce-bbe6-181c785ca9e0.jpg.jpeg
 b342ac14-24e9-4d91-a7b0-78d03b276385.jpg.jpeg
 b4a2053c-12f9-4fe8-a75c-7f126503de53.jpg.jpeg
 IMG_0975.heic
+
+# Course slide decks (IDR/FDR, monitoring subsystem slides) -- submitted
+# separately, not reference material the repo itself needs.
+Documentation/IDR_FDR_Template_V5.pptx
+Documentation/IDR_Features_2_3_4.pptx
+Documentation/Monitoring_Subsystems_4_Slides.pptx
+
+# Loose diagram images/script at Documentation/ root -- NOT the Product
+# Specification's own media/ folder (those stay tracked, they're the
+# spec's actual figures).
+Documentation/control-algorithms-user-interface-diagram.png
+Documentation/sensing-measurement-protection-diagram.png
+Documentation/gen_two_diagrams.py
+
+# Personal working-style preferences, not project documentation.
+ADVISOR_MODE.md

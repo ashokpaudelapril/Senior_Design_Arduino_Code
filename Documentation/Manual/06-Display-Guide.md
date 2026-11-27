@@ -1,84 +1,93 @@
 # 6. Display Guide
 
-The 3.5" touch screen shows a tabbed status display. A tab bar runs across the top, and one tab's information is shown below it at a time.
+The 3.5" touchscreen is a **2-level** interface: a Home screen with 4 big buttons, and two tab groups (Measurement, Control) reached from it. There is no longer one flat row of 9 tabs.
 
-## 6.1 Tab Bar
+## 6.1 Home Screen (boot default)
+
+Four full-width buttons, stacked:
+
+| Button | Color | Action |
+|---|---|---|
+| **STOP** | Red | Forces every one of the 8 operator relays off AND stops charging (same as `STOP CHARGING`) — the single most-reachable "stop everything" control |
+| **START** | Green | Forces every one of the 8 operator relays on (subject to the load relays' own automatic power-available veto) AND resumes charging |
+| **MEASUREMENT** | Blue | Opens the Measurement tab group (§6.2) |
+| **CONTROL** | Teal | Opens the Control tab group (§6.3) |
+
+Below the buttons, a status line (`Status: OK` / `Status: STOPPED` / `Status: FAULT`) reflects live charge-controller state, colored to match.
+
+STOP/START are deliberately one tap from Home with no sub-navigation — they're meant to be reachable instantly regardless of what else is on screen. Both route through the exact same `loadControl_setDesired()`/`chargeController_remoteStop()`/`remoteResume()` calls every other control surface (web, Serial) uses — nothing here bypasses the load relays' power-available veto or either stage's fault latch.
+
+## 6.2 Measurement Group
+
+Tap **MEASUREMENT** from Home. Its own tab bar is **two rows** (the group has 6 tabs — one row felt cramped, split into Home + 3 tabs on top, 3 tabs below):
+
+- Row 1: **Home** (returns to Home screen) · **Solar** · **Wind** · **Ext Batt**
+- Row 2: **Battery** · **Loads** · **Temp**
 
 | Tab | Shows |
 |---|---|
-| **Solar** | Voltage, current, and power of the solar array (default tab on startup) |
-| **Wind** | Voltage, current, and power of the wind branch |
-| **Bus** | Voltage, current, and power of the common DC bus, the boost converter's input |
-| **Battery** | Voltage, current, and power at the battery / boost output |
-| **Control** | Duty cycle (PWM, as a percentage) and boost efficiency |
-| **Temp** | GaN switch and inductor temperatures, from the two DS18B20 probes |
-| **Relays** | Six buttons (Solar, Wind, Data Ctr, EV Chg, LED Lamp, Other) — tap to turn each relay-controlled circuit on/off. See §6.1a |
-| **Status** | Charge-controller state: **OK** in green, or **FAULT** in red, with the reason |
+| **Solar** | Solar array voltage, current, power |
+| **Wind** | Wind branch voltage, current, power |
+| **Ext Batt** | External battery branch voltage, current, power |
+| **Battery** | Battery / boost-output voltage, current, power |
+| **Loads** | Aggregate load bus reading, plus each of the 4 individual loads (Data Center, EV, LED Lamp, Other) |
+| **Temp** | Boost GaN and buck GaN switch temperatures |
 
-The active tab is shown in white in the tab bar. Inactive tabs are grey.
+The page background in this group is a pale blue tint, matching the MEASUREMENT button's color — a visual cue for which group you're in.
 
-Every tab also shows a footer at the bottom: **Mode: AUTOMATIC** or **Mode: MANUAL TEST**, reflecting `MANUAL_PWM_TEST_MODE` in `Config.h`. Since this is a compile-time setting, it can't change without a re-upload, so the footer is accurate for as long as the board is running.
+## 6.3 Control Group
 
-## 6.1a The Relays Tab
+Tap **CONTROL** from Home. Its tab bar is a single row: **Home** · **Control** · **Relays** · **Status**.
 
-Each button controls one relay-controlled circuit (the solar array, the whole wind subsystem, and 4 demo loads — data center, EV charging, LED lamp, other). Tapping a button toggles what you're asking for, not necessarily what happens immediately — the button's color tells you which:
-
-| Color | Means |
+| Tab | Shows |
 |---|---|
-| **Grey**, "OFF" | You haven't asked for this one to be on |
-| **Green**, "ON" | You asked for it, and it's actually energized |
-| **Yellow**, "WAIT" | You asked for it, but it's being held off — **load buttons only** |
+| **Control** | Boost duty cycle, buck duty cycle, and efficiency, as percentages |
+| **Relays** | 8 buttons (one per operator relay) plus an **ALL ON** / **ALL OFF** row — see §6.3a |
+| **Status** | Charge-controller state, with **Stop**/**Resume** buttons — see §6.3b |
 
-**Why a load button can show WAIT:** the 4 load relays (Data Ctr, EV Chg, LED Lamp, Other) have an automatic check on top of your button press — `LoadControl.cpp` only actually energizes one if the battery/charge-output sensor shows enough power available (`LOAD_ENABLE_MIN_BATTERY_POWER_W` in `Config.h`). Tapping the button sets your intent; it doesn't override this check. The **Solar** and **Wind** buttons have no such check — they go straight to ON or OFF.
+The page background in this group is a pale green/teal tint, matching the CONTROL button's color.
 
-**This is a deliberate, demonstrable feature**, not a bug: e.g. tap all 4 load buttons ON, then watch one or more flip to WAIT if you block the solar panel and power drops below the threshold.
+### 6.3a The Relays Tab
 
-## 6.2 Switching Tabs
+Eight buttons: **Solar**, **Wind**, **Ext Batt**, **Wind Mtr**, **Data Ctr**, **EV Chg**, **LED Lamp**, **Other** — one per operator-controllable relay (the battery/boost-output relay is not here; `ChargeController` manages it automatically). Tapping a button toggles what you're asking for, not necessarily what happens immediately — color tells you which:
 
-Tap any tab in the top bar. The screen switches right away.
-
-Tapping anywhere below the tab bar does nothing, **except on the Relays tab**, where tapping one of its 6 buttons toggles that relay (see §6.1a).
-
-## 6.3 How Values Update
-
-- Values refresh about **twice per second**.
-- The tab you're on always shows the latest reading. Switching tabs redraws it immediately.
-- Each number is shown with a fixed number of decimal places: two for voltage, current, and power, and one for duty cycle and efficiency.
-- Efficiency shows **0.0 %** whenever the input is below 0.1 W. That's expected, not a fault. See [04-Serial-Output-Reference.md](04-Serial-Output-Reference.md) for why.
-- The **Temp** tab shows **"--"** instead of a number until the first temperature reading completes (DS18B20 probes take up to ~800ms per reading) or if a probe isn't connected. That's expected, not a fault.
-
-## 6.4 Status Tab Meanings
-
-| Shown | Meaning | What to do |
+| Color | Shown text | Means |
 |---|---|---|
-| **OK** (green), "Running normally." | No fault latched | Nothing |
-| **FAULT** (red), with a reason line, "Output off. Reset the board to clear." | A fault has latched and duty cycle is forced to 0 % | Find the cause using [05-Troubleshooting.md](05-Troubleshooting.md), then reset |
+| Light / inactive | `OFF` | You haven't asked for this one to be on |
+| Green | `ON` | You asked for it, and it's actually energized |
+| Amber/yellow | `WAIT` | You asked for it, but it's being held off — **load relays only** (Data Ctr, EV Chg, LED Lamp, Other) |
 
-The reason line shows one of four short messages, matching the fault checks in `ChargeController.cpp`:
+**Why a load button can show WAIT:** the 4 load relays have an automatic check on top of your button press — `LoadControl.cpp` only actually energizes one if the battery/boost-output sensor shows enough power available (`LOAD_ENABLE_MIN_BATTERY_POWER_W` in `Config.h`). Tapping the button sets your intent; it doesn't override this check. Solar/Wind/Ext Batt/Wind Mtr have no such check — they go straight to ON or OFF.
 
-| Reason shown | Which check tripped |
-|---|---|
-| "Battery sensor not responding" | Sensor-missing check (automatic mode only) |
-| "Possible open circuit (no battery/load)" | Open-circuit / pinned-duty timeout (automatic mode only) |
-| "Hard voltage/current limit exceeded" | Hard safety cutoff (both modes) |
-| "Overtemperature (GaN switch or inductor)" | Thermal cutoff (both modes) — only trips if the probes have a valid reading; if they're not connected, this protection is silently absent, see [01-Wiring-and-Assembly.md](01-Wiring-and-Assembly.md) §1.3a |
+**ALL ON / ALL OFF** sets all 8 at once, same single actuation path as every individual button.
 
-This is the same information the Serial Monitor prints at the moment of the fault, just also available on the Status tab after the fact, without needing a laptop attached.
+### 6.3b The Status Tab
 
-## 6.5 Not Shown on the Display
+Shows one of three states, each with its own color and message:
 
-- **Load sensor:** not shown. It's a placeholder until the buck converter exists. See [01-Wiring-and-Assembly.md](01-Wiring-and-Assembly.md) §1.1.
-- **Exact fault numbers:** the Status tab shows the fault reason, but not the measured voltage/current at the moment it tripped. Those numbers are still Serial-only — see [04-Serial-Output-Reference.md](04-Serial-Output-Reference.md).
+| State | Color | Meaning |
+|---|---|---|
+| **OK** | Green | Running normally |
+| **STOPPED** | Amber | An operator deliberately paused charging (not a fault) — resumable with no investigation needed |
+| **FAULT** | Red | A latched fault — see below |
+
+When faulted, the reason line now shows the **actual reading that tripped it** (e.g. `Hard limit: battery voltage 15.3V exceeds 15.0V max (I=1.42A)`), wrapped across up to 2 lines if it's long — the same text the Serial Monitor and both web UIs show.
+
+Below the status, **Stop** / **Resume** buttons mirror the web dashboard's — greyed out and non-interactive whenever they wouldn't apply (e.g. Resume is inert while actually faulted; clear the fault first).
+
+## 6.4 Navigating
+
+- Tap **Home** (leftmost segment of either group's tab bar) to return to the Home screen
+- Tap any other tab in a group's bar to switch to it within that group
+- Taps are **edge-triggered** — each physical press fires its action exactly once, regardless of how long you hold it (this was a real bug previously: holding a toggle button across more than one touch-poll cycle could double-fire it back to its starting state)
+
+## 6.5 How Values Update
+
+- Values refresh about **twice a second**, redrawn incrementally (only what changed) rather than clearing and repainting the whole screen each time — avoids visible flicker
+- Each number is shown with a fixed number of decimal places: two for voltage/current/power, one for duty cycle and efficiency
+- Efficiency shows **0.0%** whenever solar+wind input is below 0.1W — expected, not a fault
+- Temperatures show **"--"** until the first DS18B20 reading completes (~800ms after power-up) or if a probe isn't connected — expected, not a fault
 
 ## 6.6 Troubleshooting the Display
 
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| Blank screen | `LCD_RST` (pin 9) not connected | Connect it, then reset |
-| Colors look wrong (e.g. red and blue swapped) | Panel color order | Add `tft.invertDisplay(true);` after `tft.begin();` in `Display.cpp`, per user reports on this panel |
-| Tapping a tab does nothing | Touch controller not responding, or tap zones off | Check CTP_SDA/SCL (pins 20/21) and CTP_RST/INT (pins 6/3). If the tab is wrong, touch coordinates may need flipping in `display_handleTouch()` |
-| Tapping opens the wrong tab | Touch x-axis is mirrored or swapped for landscape | Adjust the coordinate mapping in `display_handleTouch()` |
-| Numbers stop updating | Serial output still works but the screen doesn't, or the board is stuck | Check the Serial Monitor. If it updates there, check the display SPI wiring (control pins 8, 9, 10; SPI on the Giga's main header D89–D91) |
-| Text overlaps or is cut off | Panel orientation differs | Change `tft.setRotation(1)` to 0–3 in `Display.cpp` |
-
-If a fix changes the code, update this section and the bench test log.
+See [05-Troubleshooting.md](05-Troubleshooting.md) §5.4 (display) and §5.6 (touch) for symptoms and fixes — both sections include specific gotchas already learned the hard way on this exact panel (notably: don't reach for `tft.invertDisplay()` as a color fix).

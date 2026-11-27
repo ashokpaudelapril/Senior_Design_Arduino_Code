@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UWBG Power Converter · Laptop Dashboard</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+<script defer src="{{ url_for('static', filename='chart.umd.min.js') }}"></script>
+<script defer src="{{ url_for('static', filename='dashboard.js') }}"></script>
+</head>
+<body>
+<header class="masthead">
+  <div class="shell masthead-inner">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      UWBG<span class="brand-detail">7290 / E1.07</span>
+    </div>
+    <nav aria-label="Dashboard sections">
+      <a href="#power">Telemetry</a>
+      <a href="#relays">Relays</a>
+      <a href="#history">History</a>
+    </nav>
+  </div>
+</header>
+
+<main class="shell">
+  <div class="title-row">
+    <h1>Power Converter</h1>
+    <div class="connection-state">
+      <span class="status offline" id="statusPill" role="status">Connecting</span>
+    </div>
+  </div>
+
+  <div class="operating-bar">
+    <form id="gigaForm" class="control-group">
+      <label for="gigaHostInput">GIGA address</label>
+      <div class="form-controls">
+        <input id="gigaHostInput" name="host" type="text" placeholder="192.168.1.100"
+               required spellcheck="false" autocomplete="off" autocapitalize="none">
+        <button class="btn primary" id="connectBtn" type="submit">Connect</button>
+      </div>
+    </form>
+    <div class="control-group">
+      <span class="control-label">Charging control</span>
+      <div class="form-controls">
+        <button class="btn" id="chargeStopBtn" type="button" disabled>Stop Charging</button>
+        <button class="btn" id="chargeResumeBtn" type="button" disabled>Resume Charging</button>
+        <button class="btn danger" id="resetFaultBtn" type="button" disabled>Reset Fault</button>
+      </div>
+    </div>
+    <div class="control-group">
+      <span class="control-label">Public dashboard (Supabase)</span>
+      <!--
+        WHY THE KEY IS NEVER PRE-FILLED OR SHOWN AGAIN: it's held in
+        app.py's process memory only (supabase_push.py), never written to
+        disk -- restarting the Flask app forgets it, by design, so there's
+        always a session where it's genuinely unset to reflect here.
+      -->
+      <form id="supabaseKeyForm" class="form-controls">
+        <input id="supabaseKeyInput" name="key" type="password" placeholder="Supabase secret key"
+               spellcheck="false" autocomplete="off">
+        <button class="btn" id="supabaseSetKeyBtn" type="submit">Set Key</button>
+        <button class="btn" id="supabaseClearKeyBtn" type="button">Clear Key</button>
+        <button class="toggle" id="supabasePushToggle" type="button" role="switch"
+                aria-checked="false" aria-label="Public push" disabled></button>
+      </form>
+      <span class="control-note" id="supabaseStatusNote">Checking…</span>
+    </div>
+  </div>
+  <p class="fault-banner" id="faultBanner" role="alert" hidden></p>
+  <p class="feedback" id="commandFeedback" role="status"></p>
+
+  <div class="trend-legend" aria-label="Reading trend legend">
+    <span>5-second trend</span>
+    <span class="trend trend-rising">↑ Rising</span>
+    <span class="trend trend-falling">↓ Falling</span>
+    <span class="trend trend-steady">— Steady</span>
+    <span class="trend trend-settling">Settling</span>
+  </div>
+
+  <section id="power" aria-labelledby="powerTitle">
+    <div class="section-heading">
+      <h2 id="powerTitle">Power Readings</h2>
+    </div>
+    <div class="power-panel">
+      <div class="panel-heading"><h3>Sources &amp; converter</h3></div>
+      <div class="meter-grid" id="sourceGrid"></div>
+      <div class="panel-heading load-heading">
+        <h3>Load circuits</h3>
+        <div class="load-total" id="loadTotal"></div>
+      </div>
+      <div class="meter-grid" id="loadGrid"></div>
+    </div>
+  </section>
+
+  <section aria-labelledby="statsTitle">
+    <div class="section-heading">
+      <h2 id="statsTitle">Converter Performance</h2>
+    </div>
+    <div class="meter-grid stats-grid" id="statsGrid"></div>
+  </section>
+
+  <section id="relays" aria-labelledby="relayTitle">
+    <div class="section-heading">
+      <h2 id="relayTitle">Relays</h2>
+      <div class="form-controls">
+        <button class="btn" id="allOnBtn" type="button" disabled>All On</button>
+        <button class="btn danger" id="allOffBtn" type="button" disabled>All Off</button>
+      </div>
+    </div>
+    <div class="relay-grid" id="relayGrid"></div>
+  </section>
+
+  <section id="history" aria-labelledby="historyTitle">
+    <div class="section-heading">
+      <h2 id="historyTitle">History</h2>
+      <span id="historySummary" class="section-note">Loading history…</span>
+    </div>
+    <div class="charts">
+      <article class="chart-card">
+        <h3 id="batteryVoltageTitle">Battery voltage <span>V</span></h3>
+        <div class="chart-plot"><canvas id="batteryVoltageChart" role="img" aria-labelledby="batteryVoltageTitle"></canvas></div>
+      </article>
+      <article class="chart-card">
+        <h3 id="batteryCurrentTitle">Battery current <span>A</span></h3>
+        <div class="chart-plot"><canvas id="batteryCurrentChart" role="img" aria-labelledby="batteryCurrentTitle"></canvas></div>
+      </article>
+      <article class="chart-card">
+        <h3 id="efficiencyTitle">Efficiency <span>%</span></h3>
+        <div class="chart-plot"><canvas id="efficiencyChart" role="img" aria-labelledby="efficiencyTitle"></canvas></div>
+      </article>
+      <article class="chart-card">
+        <h3 id="dutyTitle">Duty cycle <span>%</span></h3>
+        <div class="chart-plot"><canvas id="dutyChart" role="img" aria-labelledby="dutyTitle"></canvas></div>
+      </article>
+      <article class="chart-card">
+        <h3 id="loadPowerTitle">Load power <span>W</span></h3>
+        <div class="chart-plot"><canvas id="loadPowerChart" role="img" aria-labelledby="loadPowerTitle"></canvas></div>
+      </article>
+      <article class="chart-card">
+        <h3 id="tempTitle">GaN switch temperature <span>°C</span></h3>
+        <div class="chart-plot"><canvas id="tempChart" role="img" aria-labelledby="tempTitle"></canvas></div>
+      </article>
+    </div>
+  </section>
+</main>
+</body>
+</html>

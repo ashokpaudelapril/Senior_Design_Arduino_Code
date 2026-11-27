@@ -1,9 +1,10 @@
 // ---------------------------------------------------------------------------
 // SENSORS MODULE (implementation)
 //
-// WHAT: Sets up I2C and the five INA226 sensor objects (solar, battery,
-//       wind, common bus, load), and exposes sensors_init() to bring them
-//       online.
+// WHAT: Sets up I2C and all 8 INA226 sensor objects (solar, wind, external
+//       battery, boost output/"battery", and 4 individual load sensors),
+//       all reached through a TCA9548A multiplexer, and exposes
+//       sensors_init() to bring them online.
 //
 // HOW:  INA226_WE measures the voltage across a known shunt resistor to
 //       derive current (I = V_shunt / R_shunt), then combines that with bus
@@ -13,42 +14,131 @@
 //       wrong and current/power readings come out scaled incorrectly even
 //       though voltage still looks fine.
 //
+//       Every sensor object below is constructed at the SAME address
+//       (INA226_MUXED_ADDR, 0x40) -- what actually determines which
+//       physical chip responds is selectMuxChannel(), called immediately
+//       before every transaction. An INA226_WE object is really just "a
+//       handle for talking to address 0x40"; which real sensor sits behind
+//       that address at any moment is entirely the mux's doing.
+//
 // WHY:  This lives in its own .cpp file (not the main .ino) so the sensor
-//       object (inaSolar) and its setup details are private to this module
-//       -- nothing outside Sensors.cpp/.h needs to know an INA226_WE object
-//       exists at all.
+//       objects and their setup details are private to this module --
+//       nothing outside Sensors.cpp/.h needs to know an INA226_WE object or
+//       a mux even exists.
 // ---------------------------------------------------------------------------
 
 #include <Wire.h>          // I2C bus library
 #include <INA226_WE.h>     // INA226 sensor driver library
 #include "Sensors.h"       // This module's own public declarations (PowerReading, etc.)
-#include "Config.h"        // Sensor address + calibration constants
+#include "Config.h"        // Sensor channel + calibration constants
 
-INA226_WE inaSolar     = INA226_WE(INA226_SOLAR_ADDR);      // Sensor object bound to the solar sensor's I2C address
-INA226_WE inaBattery   = INA226_WE(INA226_BATTERY_ADDR);    // Sensor object bound to the battery/charge-output sensor's I2C address
-INA226_WE inaWind      = INA226_WE(INA226_WIND_ADDR);       // Sensor object bound to the wind branch sensor's I2C address
-INA226_WE inaCommonBus = INA226_WE(INA226_COMMONBUS_ADDR);  // Sensor object bound to the common DC bus sensor's I2C address
-INA226_WE inaLoad      = INA226_WE(INA226_LOAD_ADDR);       // Sensor object bound to the load sensor's I2C address (PLACEHOLDER -- see Config.h)
+INA226_WE inaSolar       = INA226_WE(INA226_MUXED_ADDR);
+INA226_WE inaWind        = INA226_WE(INA226_MUXED_ADDR);
+INA226_WE inaExtBattery  = INA226_WE(INA226_MUXED_ADDR);
+INA226_WE inaBattery     = INA226_WE(INA226_MUXED_ADDR);   // "boost output" -- same point as always, see Sensors.h
+INA226_WE inaLoad1       = INA226_WE(INA226_MUXED_ADDR);   // Data center
+INA226_WE inaLoad2       = INA226_WE(INA226_MUXED_ADDR);   // EV charging
+INA226_WE inaLoad3       = INA226_WE(INA226_MUXED_ADDR);   // LED lamp
+INA226_WE inaLoad4       = INA226_WE(INA226_MUXED_ADDR);   // Other
+
+// ---------------------------------------------------------------------------
+// selectMuxChannel() -- must be called before any I2C transaction aimed at
+// a muxed sensor. The TCA9548A only routes to whichever channel was
+// selected last, so this can't be a one-time setup() call -- every
+// transaction needs it fresh, for every sensor, every time. A plain raw
+// I2C write (not through INA226_WE), same "talk to the real registers
+// directly" approach already used project-wide -- the mux has no library
+// here, just one control byte.
+// ---------------------------------------------------------------------------
+static void selectMuxChannel(uint8_t channel) {
+  Wire.beginTransmission(TCA9548A_ADDR);
+  Wire.write(1 << channel);   // One-hot channel select -- only this channel's SDx/SCx gets bridged to the main bus
+  Wire.endTransmission();
+}
+
+// ---------------------------------------------------------------------------
+// probeAllChannels() -- one-time boot diagnostic. Whether every sensor's
+// address jumper was actually reset to the factory default (0x40) when it
+// moved behind the mux, versus still carrying its old direct-wired address,
+// has never been confirmed on real hardware -- see Config.h. This settles
+// it from the real bus at every boot instead of guessing.
+// ---------------------------------------------------------------------------
+static bool probeAddress(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return (Wire.endTransmission() == 0);
+}
+
+static void probeChannel(uint8_t channel, const char* label, uint8_t oldAddr) {
+  selectMuxChannel(channel);
+  bool at0x40  = probeAddress(0x40);
+  bool atOld   = (oldAddr != 0x40) ? probeAddress(oldAddr) : at0x40;
+
+  Serial.print(F("  ch"));
+  Serial.print(channel);
+  Serial.print(F(" ("));
+  Serial.print(label);
+  Serial.print(F("): 0x40 "));
+  Serial.print(at0x40 ? F("ACK") : F("no response"));
+  if (oldAddr != 0x40) {
+    Serial.print(F(", 0x"));
+    Serial.print(oldAddr, HEX);
+    Serial.print(F(" "));
+    Serial.print(atOld ? F("ACK") : F("no response"));
+  }
+  Serial.println();
+}
+
+static void probeAllChannels() {
+  Serial.println(F("Sensors: probing all 8 mux channels..."));
+  probeChannel(MUX_CHANNEL_SOLAR,        "solar",        0x40);
+  probeChannel(MUX_CHANNEL_WIND,         "wind",         0x42);
+  probeChannel(MUX_CHANNEL_EXT_BATTERY,  "ext battery",  0x40);
+  probeChannel(MUX_CHANNEL_BOOST_OUTPUT, "boost output", 0x41);
+  probeChannel(MUX_CHANNEL_LOAD1,        "load1",        0x44);
+  probeChannel(MUX_CHANNEL_LOAD2,        "load2",        0x40);
+  probeChannel(MUX_CHANNEL_LOAD3,        "load3",        0x40);
+  probeChannel(MUX_CHANNEL_LOAD4,        "load4",        0x40);
+  Serial.println(F("All sensor objects assume 0x40 through the mux -- if any line above shows ACK only at its OLD address, that sensor's jumper needs resetting to the factory default."));
+}
 
 void sensors_init() {
   Wire.begin();   // Join I2C bus as controller (SDA=pin20, SCL=pin21 on both Mega and Giga)
 
-  inaSolar.init();                                              // Reset/configure the solar INA226 chip over I2C
-  inaSolar.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS); // Tell the library our shunt value + expected max current
+  probeAllChannels();   // One-time diagnostic -- see comment above probeAllChannels()
 
-  inaBattery.init();                                              // Reset/configure the battery INA226 chip over I2C
-  inaBattery.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS); // Same shunt/current-range values -- identical board
+  selectMuxChannel(MUX_CHANNEL_SOLAR);
+  inaSolar.init();
+  inaSolar.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS);
 
-  inaWind.init();                                              // Reset/configure the wind branch INA226 chip over I2C
-  inaWind.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS); // Same shunt/current-range values -- identical board
+  selectMuxChannel(MUX_CHANNEL_WIND);
+  inaWind.init();
+  inaWind.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS);
 
-  inaCommonBus.init();                                              // Reset/configure the common bus INA226 chip over I2C
-  inaCommonBus.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS); // Same shunt/current-range values -- identical board
+  selectMuxChannel(MUX_CHANNEL_EXT_BATTERY);
+  inaExtBattery.init();
+  inaExtBattery.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS);
 
-  inaLoad.init();                                              // Harmless if not physically wired yet -- I2C just won't get ACKed
-  inaLoad.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS); // Same placeholder shunt/current-range values as the others
+  selectMuxChannel(MUX_CHANNEL_BOOST_OUTPUT);
+  inaBattery.init();
+  inaBattery.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS);
 
-  Serial.println(F("Solar, battery, wind, common bus, and load INA226 sensors initialized."));   // Confirm setup completed, for debugging over Serial
+  selectMuxChannel(MUX_CHANNEL_LOAD1);
+  inaLoad1.init();
+  inaLoad1.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS);
+
+  selectMuxChannel(MUX_CHANNEL_LOAD2);
+  inaLoad2.init();
+  inaLoad2.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS);
+
+  selectMuxChannel(MUX_CHANNEL_LOAD3);
+  inaLoad3.init();
+  inaLoad3.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS);
+
+  selectMuxChannel(MUX_CHANNEL_LOAD4);
+  inaLoad4.init();
+  inaLoad4.setResistorRange(INA226_SHUNT_OHMS, INA226_MAX_AMPS);
+
+  Serial.println(F("Solar, wind, external battery, boost output, and 4 load INA226 sensors initialized."));
 }
 
 // ---------------------------------------------------------------------------
@@ -57,125 +147,143 @@ void sensors_init() {
 // WHAT: Takes one reading from the solar INA226 and returns it as a
 //       PowerReading (bus voltage, current, power).
 //
-// HOW:  The INA226_WE library exposes getBusVoltage_V() directly in volts,
-//       but getCurrent_mA() and getBusPower() return milliamps/milliwatts
-//       -- so we divide each by 1000 to keep our whole project working in
-//       consistent base units (volts, amps, watts).
-//
-// WHY:  Base units (V, A, W) everywhere means no code calling this function
-//       has to remember "oh, this one's in milli-something" -- one
-//       conversion here instead of scattered /1000s throughout the project.
+// HOW:  Selects MUX_CHANNEL_SOLAR first, then the INA226_WE library exposes
+//       getBusVoltage_V() directly in volts, but getCurrent_mA() and
+//       getBusPower() return milliamps/milliwatts -- so we divide each by
+//       1000 to keep our whole project working in consistent base units.
 // ---------------------------------------------------------------------------
 
 PowerReading sensors_readSolar() {
-  PowerReading reading;                                     // Create an empty struct to fill in below
-  reading.busVoltage_V = inaSolar.getBusVoltage_V();         // Already in volts -- no conversion needed
-  reading.current_A    = inaSolar.getCurrent_mA() / 1000.0;  // Library gives mA -- divide by 1000 for amps
-  reading.power_W       = inaSolar.getBusPower() / 1000.0;   // Library gives mW -- divide by 1000 for watts
-  return reading;                                            // Hand all three values back to the caller together
+  selectMuxChannel(MUX_CHANNEL_SOLAR);
+  PowerReading reading;
+  reading.busVoltage_V = inaSolar.getBusVoltage_V();
+  reading.current_A    = inaSolar.getCurrent_mA() / 1000.0;
+  reading.power_W      = inaSolar.getBusPower() / 1000.0;
+  return reading;
 }
 
 // ---------------------------------------------------------------------------
-// BLOCK 6: sensors_readBattery()
-//
-// WHAT: Takes one reading from the battery/charge-output INA226 and returns
-//       it as a PowerReading, the same shape as sensors_readSolar().
-//
-// HOW:  Identical logic to sensors_readSolar(), just against the inaBattery
-//       object/address instead of inaSolar.
-//
-// WHY:  This is the measurement the CC/CV charging algorithm compares against
-//       our 1.0A CC / 14.4V CV targets.
+// BLOCK 6: sensors_readBattery() -- the boost-output point, see Sensors.h
 // ---------------------------------------------------------------------------
 
 PowerReading sensors_readBattery() {
-  PowerReading reading;                                        // Create an empty struct to fill in below
-  reading.busVoltage_V = inaBattery.getBusVoltage_V();         // Already in volts -- no conversion needed
-  reading.current_A    = inaBattery.getCurrent_mA() / 1000.0;  // Library gives mA -- divide by 1000 for amps
-  reading.power_W       = inaBattery.getBusPower() / 1000.0;   // Library gives mW -- divide by 1000 for watts
-  return reading;                                              // Hand all three values back to the caller together
+  selectMuxChannel(MUX_CHANNEL_BOOST_OUTPUT);
+  PowerReading reading;
+  reading.busVoltage_V = inaBattery.getBusVoltage_V();
+  reading.current_A    = inaBattery.getCurrent_mA() / 1000.0;
+  reading.power_W      = inaBattery.getBusPower() / 1000.0;
+  return reading;
 }
 
 // ---------------------------------------------------------------------------
 // BLOCK 11: sensors_readWind()
-//
-// WHAT: Takes one reading from the wind branch INA226 and returns it as a
-//       PowerReading, the same shape as sensors_readSolar()/readBattery().
-//
-// HOW:  Identical logic to the other two read functions, just against the
-//       inaWind object/address.
-//
-// WHY:  Lets us monitor and log the wind generation path independently of
-//       solar, matching the block diagram's separate solar/wind branches
-//       feeding into one common DC bus.
 // ---------------------------------------------------------------------------
 
 PowerReading sensors_readWind() {
-  PowerReading reading;                                     // Create an empty struct to fill in below
-  reading.busVoltage_V = inaWind.getBusVoltage_V();         // Already in volts -- no conversion needed
-  reading.current_A    = inaWind.getCurrent_mA() / 1000.0;  // Library gives mA -- divide by 1000 for amps
-  reading.power_W       = inaWind.getBusPower() / 1000.0;   // Library gives mW -- divide by 1000 for watts
-  return reading;                                            // Hand all three values back to the caller together
+  selectMuxChannel(MUX_CHANNEL_WIND);
+  PowerReading reading;
+  reading.busVoltage_V = inaWind.getBusVoltage_V();
+  reading.current_A    = inaWind.getCurrent_mA() / 1000.0;
+  reading.power_W      = inaWind.getBusPower() / 1000.0;
+  return reading;
 }
 
 // ---------------------------------------------------------------------------
-// BLOCK 15: sensors_readCommonBus()
-//
-// WHAT: Takes one reading from the common DC bus INA226 and returns it as a
-//       PowerReading, the same shape as the other three read functions.
-//
-// HOW:  Identical logic to sensors_readSolar()/readWind()/readBattery(),
-//       just against the inaCommonBus object/address.
-//
-// WHY:  This is the true boost-converter input measurement -- placed after
-//       both isolation diodes combine, so it captures their forward-voltage
-//       drop. Efficiency.cpp uses it as the input power.
+// BLOCK 15: sensors_readExtBattery()
 // ---------------------------------------------------------------------------
 
-PowerReading sensors_readCommonBus() {
-  PowerReading reading;                                          // Create an empty struct to fill in below
-  reading.busVoltage_V = inaCommonBus.getBusVoltage_V();         // Already in volts -- no conversion needed
-  reading.current_A    = inaCommonBus.getCurrent_mA() / 1000.0;  // Library gives mA -- divide by 1000 for amps
-  reading.power_W       = inaCommonBus.getBusPower() / 1000.0;   // Library gives mW -- divide by 1000 for watts
-  return reading;                                                 // Hand all three values back to the caller together
+PowerReading sensors_readExtBattery() {
+  selectMuxChannel(MUX_CHANNEL_EXT_BATTERY);
+  PowerReading reading;
+  reading.busVoltage_V = inaExtBattery.getBusVoltage_V();
+  reading.current_A    = inaExtBattery.getCurrent_mA() / 1000.0;
+  reading.power_W      = inaExtBattery.getBusPower() / 1000.0;
+  return reading;
 }
 
 // ---------------------------------------------------------------------------
-// BLOCK 17: sensors_readLoad() -- PLACEHOLDER, see Config.h
-//
-// WHAT: Takes one reading from the load INA226 and returns it as a
-//       PowerReading, the same shape as the other four read functions.
-//
-// HOW:  Identical logic to the others, just against the inaLoad
-//       object/address.
-//
-// WHY THIS IS A PLACEHOLDER: with no buck converter built yet, this sensor
-//       isn't physically attached to anything meaningful. Calling this
-//       function right now will behave like reading any other disconnected
-//       INA226 -- likely near-zero or stale values, NOT an error, and NOT
-//       trustworthy data. This exists so wiring it up later is a five-
-//       minute repeat of this exact pattern, not a new design exercise.
+// BLOCK 17: sensors_readLoad() -- aggregated across 4 sensors, see Sensors.h
 // ---------------------------------------------------------------------------
 
 PowerReading sensors_readLoad() {
-  PowerReading reading;                                     // Create an empty struct to fill in below
-  reading.busVoltage_V = inaLoad.getBusVoltage_V();         // Already in volts -- no conversion needed
-  reading.current_A    = inaLoad.getCurrent_mA() / 1000.0;  // Library gives mA -- divide by 1000 for amps
-  reading.power_W       = inaLoad.getBusPower() / 1000.0;   // Library gives mW -- divide by 1000 for watts
-  return reading;                                            // Hand all three values back to the caller together
+  selectMuxChannel(MUX_CHANNEL_LOAD1);
+  float v1 = inaLoad1.getBusVoltage_V();
+  float i1 = inaLoad1.getCurrent_mA() / 1000.0;
+  float p1 = inaLoad1.getBusPower() / 1000.0;
+
+  selectMuxChannel(MUX_CHANNEL_LOAD2);
+  float i2 = inaLoad2.getCurrent_mA() / 1000.0;
+  float p2 = inaLoad2.getBusPower() / 1000.0;
+
+  selectMuxChannel(MUX_CHANNEL_LOAD3);
+  float i3 = inaLoad3.getCurrent_mA() / 1000.0;
+  float p3 = inaLoad3.getBusPower() / 1000.0;
+
+  selectMuxChannel(MUX_CHANNEL_LOAD4);
+  float i4 = inaLoad4.getCurrent_mA() / 1000.0;
+  float p4 = inaLoad4.getBusPower() / 1000.0;
+
+  PowerReading reading;
+  reading.busVoltage_V = v1;              // Representative -- all 4 should read the same shared bus voltage
+  reading.current_A    = i1 + i2 + i3 + i4;
+  reading.power_W      = p1 + p2 + p3 + p4;
+  return reading;
+}
+
+// ---------------------------------------------------------------------------
+// BLOCK 34: individual per-load-channel reads -- see Sensors.h. Same 4
+// sensors sensors_readLoad() already reads, just returned one at a time
+// instead of summed together.
+// ---------------------------------------------------------------------------
+
+PowerReading sensors_readLoad1() {
+  selectMuxChannel(MUX_CHANNEL_LOAD1);
+  PowerReading reading;
+  reading.busVoltage_V = inaLoad1.getBusVoltage_V();
+  reading.current_A    = inaLoad1.getCurrent_mA() / 1000.0;
+  reading.power_W      = inaLoad1.getBusPower() / 1000.0;
+  return reading;
+}
+
+PowerReading sensors_readLoad2() {
+  selectMuxChannel(MUX_CHANNEL_LOAD2);
+  PowerReading reading;
+  reading.busVoltage_V = inaLoad2.getBusVoltage_V();
+  reading.current_A    = inaLoad2.getCurrent_mA() / 1000.0;
+  reading.power_W      = inaLoad2.getBusPower() / 1000.0;
+  return reading;
+}
+
+PowerReading sensors_readLoad3() {
+  selectMuxChannel(MUX_CHANNEL_LOAD3);
+  PowerReading reading;
+  reading.busVoltage_V = inaLoad3.getBusVoltage_V();
+  reading.current_A    = inaLoad3.getCurrent_mA() / 1000.0;
+  reading.power_W      = inaLoad3.getBusPower() / 1000.0;
+  return reading;
+}
+
+PowerReading sensors_readLoad4() {
+  selectMuxChannel(MUX_CHANNEL_LOAD4);
+  PowerReading reading;
+  reading.busVoltage_V = inaLoad4.getBusVoltage_V();
+  reading.current_A    = inaLoad4.getCurrent_mA() / 1000.0;
+  reading.power_W      = inaLoad4.getBusPower() / 1000.0;
+  return reading;
 }
 
 // ---------------------------------------------------------------------------
 // BLOCK 10: sensors_isBatterySensorConnected()
 //
-// WHAT: Probes the battery sensor's I2C address directly, without asking it
-//       for any data, just to see if a device answers at all.
+// WHAT: Probes the boost-output sensor's I2C address directly (after
+//       selecting its mux channel), without asking it for any data, just
+//       to see if a device answers at all.
 //
 // HOW:  Wire.beginTransmission()/endTransmission() is the raw I2C
 //       "is anyone listening at this address?" check -- it sends just the
 //       address byte and checks for an ACK. endTransmission() returns 0
 //       only if a device acknowledged; any other value means nothing
-//       responded (not wired, wrong address, powered off, etc.).
+//       responded (not wired, wrong channel, powered off, etc.).
 //
 // WHY:  This is deliberately separate from sensors_readBattery(), which
 //       always returns SOME numbers whether or not a real sensor is there
@@ -185,7 +293,26 @@ PowerReading sensors_readLoad() {
 // ---------------------------------------------------------------------------
 
 bool sensors_isBatterySensorConnected() {
-  Wire.beginTransmission(INA226_BATTERY_ADDR);   // Start addressing the battery sensor on the I2C bus
-  byte error = Wire.endTransmission();           // Actually send it; 0 = a device ACKed, anything else = no response
-  return (error == 0);                            // true only if the sensor is actually present and responding
+  selectMuxChannel(MUX_CHANNEL_BOOST_OUTPUT);
+  Wire.beginTransmission(INA226_MUXED_ADDR);
+  byte error = Wire.endTransmission();
+  return (error == 0);
+}
+
+// ---------------------------------------------------------------------------
+// BLOCK 33: sensors_isLoadSensorConnected() -- see Sensors.h for why this
+// requires ALL 4 individual load sensors to respond, not just one.
+// ---------------------------------------------------------------------------
+
+bool sensors_isLoadSensorConnected() {
+  uint8_t channels[4] = { MUX_CHANNEL_LOAD1, MUX_CHANNEL_LOAD2, MUX_CHANNEL_LOAD3, MUX_CHANNEL_LOAD4 };
+
+  for (uint8_t i = 0; i < 4; i++) {
+    selectMuxChannel(channels[i]);
+    Wire.beginTransmission(INA226_MUXED_ADDR);
+    if (Wire.endTransmission() != 0) {
+      return false;   // Any one missing -- don't trust a partial sum
+    }
+  }
+  return true;
 }

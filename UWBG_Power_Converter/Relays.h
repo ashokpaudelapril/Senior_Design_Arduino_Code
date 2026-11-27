@@ -2,7 +2,7 @@
 #define RELAYS_H
 
 // ---------------------------------------------------------------------------
-// RELAYS: mechanism for switching the 6 relay-controlled circuits
+// RELAYS: mechanism for switching the 9 relay-controlled circuits
 //
 // WHAT: The "how to turn a relay on/off" layer -- nothing in here decides
 //       WHEN a relay should be on or off, only HOW to actually do it once
@@ -35,10 +35,16 @@ enum RelayId {
   RELAY_LOAD_EV,          // EV charging demo load
   RELAY_LOAD_LED_LAMP,    // LED lamp demo load
   RELAY_LOAD_OTHER,       // Other / general demonstration load
+  RELAY_EXT_BATTERY_SOURCE,     // External battery -> common bus, as a power source
+  RELAY_EXT_BATTERY_WINDMOTOR,  // External battery -> wind-drive motor, simulates wind input
+  // RELAY_BOOST_OUTPUT must stay last, right before RELAY_COUNT -- WebDashboard.cpp's
+  // /toggle endpoint bounds operator-reachable relay IDs with "< RELAY_BOOST_OUTPUT",
+  // which only works if every directly operator-controlled relay sits before it.
+  RELAY_BOOST_OUTPUT,     // Battery/boost-output disconnect -- safety-interlocked by ChargeController, NOT operator-controlled, see Config.h BLOCK 25
   RELAY_COUNT             // Sentinel: total number of relays, not a real one
 };
 
-// WHAT: Sets up all 6 relay pins as outputs and leaves every relay
+// WHAT: Sets up all 9 relay pins as outputs and leaves every relay
 //       de-energized (OFF). Call once from setup().
 void relays_init();
 
